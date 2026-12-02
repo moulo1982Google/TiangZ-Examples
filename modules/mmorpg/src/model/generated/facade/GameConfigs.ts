@@ -75,7 +75,7 @@ interface GameConfigSnapshot {
   readonly QuestObjectiveConfig: ConfigTable<game.QuestObjectiveConfig>;
 }
 
-export const GameConfigSchemaFingerprint = "05aa5cdaaf6c23e94862fe7b17fa59539a8c6768714bbaf9cd12dd4f15574430";
+export const GameConfigSchemaFingerprint = "1cdb89be28ecd65c062802f4073224a367b573134370a05b9429e4a993620419";
 
 export class GameConfigRegistry {
   private static current: GameConfigSnapshot | undefined;

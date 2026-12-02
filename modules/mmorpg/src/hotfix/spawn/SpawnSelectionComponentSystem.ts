@@ -1,40 +1,25 @@
-import { SpawnSelectionCandidateKind, SpawnSelectionComponent, SpawnSelectionContentProfileComponent, InteractableContentProfileComponent, MonsterContentProfileComponent, type InteractableComponent, type MonsterComponent, type SpawnSelectionEntityCandidateKindValue } from "#tiangz/module";
+import { InteractableComponent, InteractableContentProfileComponent, MonsterComponent, MonsterContentProfileComponent, SpawnSelectionCandidateKind, SpawnSelectionComponent, SpawnSelectionContentProfileComponent, SpawnSelectionRuntimeState, type SpawnSelectionEntityCandidateKindValue } from "#tiangz/module";
 import { systemFor } from "#tiangz/model";
-import { SpawnSelectionRuntimeState } from "./SpawnSelectionRuntimeState";
+import {
+  ActivateSpawnSelectionGroup,
+  AdvanceSpawnSelection,
+  DeactivateSpawnSelectionGroup,
+  ReleaseSpawnSelectionCandidate,
+  SpawnSelectionOwns,
+  SpawnSelectionOwnsGroup,
+  StartSpawnSelection,
+  type SpawnSelectionSink,
+} from "./SpawnSelection";
 
 const SPAWN_SELECTION_SWEEP_MS = 1_000;
 
 @systemFor(SpawnSelectionComponent)
 export class SpawnSelectionComponentSystem extends SpawnSelectionComponent {
-  protected override Awake(monster: MonsterComponent, interactable: InteractableComponent): void {
+  protected override Awake(_monster: MonsterComponent, _interactable: InteractableComponent): void {
     const profile = this.DomainScene().GetComponent(SpawnSelectionContentProfileComponent);
     this.ValidateCandidateCatalogs(profile);
-    const runtime = new SpawnSelectionRuntimeState(
-      profile.GetGroups(),
-      (candidate) => {
-        if (candidate.kind === SpawnSelectionCandidateKind.Monster) {
-          monster.ActivateSpawn(candidate.spawnId);
-        } else {
-          interactable.ActivateSpawn(candidate.spawnId);
-        }
-        this.DomainScene().logger.info("spawn selection candidate activated", {
-          kind: candidate.kind,
-          spawnId: candidate.spawnId,
-        });
-      },
-      (candidate) => {
-        if (candidate.kind === SpawnSelectionCandidateKind.Monster) {
-          monster.DeactivateSpawn(candidate.spawnId);
-        } else {
-          interactable.DeactivateSpawn(candidate.spawnId);
-        }
-        this.DomainScene().logger.info("spawn selection candidate deactivated", {
-          kind: candidate.kind,
-          spawnId: candidate.spawnId,
-        });
-      },
-    );
-    runtime.Start(Date.now());
+    const runtime = new SpawnSelectionRuntimeState(profile.GetGroups());
+    StartSpawnSelection(runtime, this.Sink());
     this.runtimeState = runtime;
     this.NewRepeatedTimer(SPAWN_SELECTION_SWEEP_MS, "Update1Hz");
     this.DomainScene().logger.info("spawn selection component ready", {
@@ -44,27 +29,27 @@ export class SpawnSelectionComponentSystem extends SpawnSelectionComponent {
   }
 
   Owns(kind: SpawnSelectionEntityCandidateKindValue, spawnId: number): boolean {
-    return this.Runtime().Owns(kind, spawnId);
+    return SpawnSelectionOwns(this.Runtime(), kind, spawnId);
   }
 
   OwnsGroup(groupId: string): boolean {
-    return this.Runtime().OwnsGroup(groupId);
+    return SpawnSelectionOwnsGroup(this.Runtime(), groupId);
   }
 
   ActivateGroup(groupId: string): boolean {
-    const activated = this.Runtime().ActivateGroup(groupId);
+    const activated = ActivateSpawnSelectionGroup(this.Runtime(), groupId, this.Sink());
     if (activated) this.DomainScene().logger.info("spawn selection group activated", { groupId });
     return activated;
   }
 
   DeactivateGroup(groupId: string): boolean {
-    const deactivated = this.Runtime().DeactivateGroup(groupId);
+    const deactivated = DeactivateSpawnSelectionGroup(this.Runtime(), groupId, this.Sink());
     if (deactivated) this.DomainScene().logger.info("spawn selection group deactivated", { groupId });
     return deactivated;
   }
 
   Release(kind: SpawnSelectionEntityCandidateKindValue, spawnId: number, eligibleAtMs: number): boolean {
-    const released = this.Runtime().Release(kind, spawnId, eligibleAtMs);
+    const released = ReleaseSpawnSelectionCandidate(this.Runtime(), kind, spawnId, eligibleAtMs);
     if (released) {
       this.DomainScene().logger.info("spawn selection candidate cooling", {
         kind,
@@ -76,14 +61,41 @@ export class SpawnSelectionComponentSystem extends SpawnSelectionComponent {
   }
 
   Update1Hz(): void {
-    this.Runtime().Advance(Date.now());
+    AdvanceSpawnSelection(this.Runtime(), Date.now(), this.Sink());
   }
 
   private Runtime(): SpawnSelectionRuntimeState {
-    if (!(this.runtimeState instanceof SpawnSelectionRuntimeState)) {
-      throw new Error("spawn selection runtime is not initialized");
-    }
+    if (!this.runtimeState) throw new Error("spawn selection runtime is not initialized");
     return this.runtimeState;
+  }
+
+  /** 每次调用现取当前 Hotfix 行为，状态里不保存回调。 / Builds the sink from current Hotfix behavior per call; state never stores callbacks. */
+  private Sink(): SpawnSelectionSink {
+    const scene = this.DomainScene();
+    return {
+      activate: (candidate) => {
+        if (candidate.kind === SpawnSelectionCandidateKind.Monster) {
+          scene.GetComponent(MonsterComponent).ActivateSpawn(candidate.spawnId);
+        } else {
+          scene.GetComponent(InteractableComponent).ActivateSpawn(candidate.spawnId);
+        }
+        scene.logger.info("spawn selection candidate activated", {
+          kind: candidate.kind,
+          spawnId: candidate.spawnId,
+        });
+      },
+      deactivate: (candidate) => {
+        if (candidate.kind === SpawnSelectionCandidateKind.Monster) {
+          scene.GetComponent(MonsterComponent).DeactivateSpawn(candidate.spawnId);
+        } else {
+          scene.GetComponent(InteractableComponent).DeactivateSpawn(candidate.spawnId);
+        }
+        scene.logger.info("spawn selection candidate deactivated", {
+          kind: candidate.kind,
+          spawnId: candidate.spawnId,
+        });
+      },
+    };
   }
 
   private ValidateCandidateCatalogs(profile: SpawnSelectionContentProfileComponent): void {

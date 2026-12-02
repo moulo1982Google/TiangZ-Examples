@@ -5,7 +5,43 @@ import {
   SpawnSelectionCandidateKind,
   SpawnSelectionContentProfileComponent,
 } from "../modules/mmorpg/src/model/spawn/SpawnSelectionContentProfileComponent";
-import { SpawnSelectionRuntimeState } from "../modules/mmorpg/src/hotfix/spawn/SpawnSelectionRuntimeState";
+import { SpawnSelectionRuntimeState } from "../modules/mmorpg/src/model/spawn/SpawnSelectionRuntimeState";
+import {
+  ActivateSpawnSelectionGroup,
+  AdvanceSpawnSelection,
+  DeactivateSpawnSelectionGroup,
+  IsSpawnSelectionActive,
+  ReleaseSpawnSelectionCandidate,
+  SpawnSelectionActiveCount,
+  SpawnSelectionOwnsGroup,
+  StartSpawnSelection,
+  type SpawnSelectionSink,
+} from "../modules/mmorpg/src/hotfix/spawn/SpawnSelection";
+import type { SpawnSelectionEntityCandidate, SpawnSelectionEntityCandidateKindValue, SpawnSelectionGroup } from "../modules/mmorpg/src/model/spawn/SpawnSelectionContentProfileComponent";
+
+type Candidate = Readonly<SpawnSelectionEntityCandidate>;
+
+/** 测试辅助：把 Model 状态与 Hotfix 行为组合成原先的调用形状。 / Test helper pairing Model state with Hotfix behavior. */
+function createRuntime(
+  groups: readonly Readonly<SpawnSelectionGroup>[],
+  activate: (candidate: Candidate) => void,
+  deactivate: (candidate: Candidate) => void,
+) {
+  const state = new SpawnSelectionRuntimeState(groups);
+  const sink: SpawnSelectionSink = { activate, deactivate };
+  return {
+    state,
+    Start: (roll: () => number) => StartSpawnSelection(state, sink, roll),
+    Advance: (nowMs: number, roll: () => number) => AdvanceSpawnSelection(state, nowMs, sink, roll),
+    Release: (kind: SpawnSelectionEntityCandidateKindValue, spawnId: number, eligibleAtMs: number) =>
+      ReleaseSpawnSelectionCandidate(state, kind, spawnId, eligibleAtMs),
+    IsActive: (kind: SpawnSelectionEntityCandidateKindValue, spawnId: number) => IsSpawnSelectionActive(state, kind, spawnId),
+    ActiveCount: (groupId: string) => SpawnSelectionActiveCount(state, groupId),
+    OwnsGroup: (groupId: string) => SpawnSelectionOwnsGroup(state, groupId),
+    ActivateGroup: (groupId: string, roll: () => number) => ActivateSpawnSelectionGroup(state, groupId, sink, roll),
+    DeactivateGroup: (groupId: string) => DeactivateSpawnSelectionGroup(state, groupId, sink),
+  };
+}
 
 export function main(): void {
   const owner = "org.example.spawn-selection";
@@ -37,13 +73,13 @@ export function main(): void {
 
   const activations: string[] = [];
   const deactivations: string[] = [];
-  const runtime = new SpawnSelectionRuntimeState(profile.GetGroups(), (candidate) => {
+  const runtime = createRuntime(profile.GetGroups(), (candidate) => {
     activations.push(`${candidate.kind}:${candidate.spawnId}`);
   }, (candidate) => {
     deactivations.push(`${candidate.kind}:${candidate.spawnId}`);
   });
 
-  runtime.Start(100, () => 0.99);
+  runtime.Start(() => 0.99);
   assert.deepEqual(activations, [`${SpawnSelectionCandidateKind.Interactable}:202`]);
   assert.equal(runtime.IsActive(SpawnSelectionCandidateKind.Interactable, 202), true);
 
@@ -61,8 +97,24 @@ export function main(): void {
   assert.equal(runtime.IsActive(SpawnSelectionCandidateKind.Interactable, 201), true);
   assert.equal(runtime.IsActive(SpawnSelectionCandidateKind.Interactable, 202), false);
 
+  // 热更后新行为在同一 Model 实例上继续工作，状态里不残留旧回调。
+  // After a hot reload, new behavior keeps working on the same Model instance; no stale callbacks remain in state.
+  assert.equal(Object.values(runtime.state).some((value) => typeof value === "function"), false);
+  const reloadedActivations: number[] = [];
+  const reloadedDeactivations: number[] = [];
+  const reloadedSink: SpawnSelectionSink = {
+    activate: (candidate) => reloadedActivations.push(candidate.spawnId),
+    deactivate: (candidate) => reloadedDeactivations.push(candidate.spawnId),
+  };
+  assert.equal(ReleaseSpawnSelectionCandidate(runtime.state, SpawnSelectionCandidateKind.Interactable, 201, 700), true);
+  AdvanceSpawnSelection(runtime.state, 700, reloadedSink, () => 0.99);
+  assert.deepEqual(reloadedDeactivations, [201]);
+  assert.deepEqual(reloadedActivations, [202]);
+  assert.equal(activations.length, 2);
+  assert.equal(IsSpawnSelectionActive(runtime.state, SpawnSelectionCandidateKind.Interactable, 202), true);
+
   const capacityActivations: number[] = [];
-  const capacityRuntime = new SpawnSelectionRuntimeState([{
+  const capacityRuntime = createRuntime([{
     id: "two-of-three",
     maximumActive: 2,
     candidates: [
@@ -71,7 +123,7 @@ export function main(): void {
       { kind: SpawnSelectionCandidateKind.Monster, spawnId: 3, weight: 1 },
     ],
   }], (candidate) => capacityActivations.push(candidate.spawnId), () => {});
-  capacityRuntime.Start(0, () => 0);
+  capacityRuntime.Start(() => 0);
   assert.deepEqual(capacityActivations, [1, 2]);
   assert.equal(capacityRuntime.ActiveCount("two-of-three"), 2);
   assert.equal(capacityRuntime.Release(SpawnSelectionCandidateKind.Monster, 1, 500), true);
@@ -112,12 +164,12 @@ export function main(): void {
   hierarchy.Seal();
   const hierarchyActivations: string[] = [];
   const hierarchyDeactivations: string[] = [];
-  const hierarchyRuntime = new SpawnSelectionRuntimeState(
+  const hierarchyRuntime = createRuntime(
     hierarchy.GetGroups(),
     (candidate) => hierarchyActivations.push(`${candidate.kind}:${candidate.spawnId}`),
     (candidate) => hierarchyDeactivations.push(`${candidate.kind}:${candidate.spawnId}`),
   );
-  hierarchyRuntime.Start(0, () => 0);
+  hierarchyRuntime.Start(() => 0);
   assert.deepEqual(hierarchyActivations, ["1:301", "1:302"]);
   assert.equal(hierarchyRuntime.ActiveCount("root"), 1);
   assert.equal(hierarchyRuntime.ActiveCount("child-a"), 2);
@@ -132,12 +184,12 @@ export function main(): void {
 
   const sameChildActivations: string[] = [];
   const sameChildDeactivations: string[] = [];
-  const sameChildRuntime = new SpawnSelectionRuntimeState(
+  const sameChildRuntime = createRuntime(
     hierarchy.GetGroups(),
     (candidate) => sameChildActivations.push(`${candidate.kind}:${candidate.spawnId}`),
     (candidate) => sameChildDeactivations.push(`${candidate.kind}:${candidate.spawnId}`),
   );
-  sameChildRuntime.Start(0, () => 0);
+  sameChildRuntime.Start(() => 0);
   assert.equal(sameChildRuntime.Release(SpawnSelectionCandidateKind.Monster, 301, 1_000), true);
   sameChildRuntime.Advance(1_000, () => 0);
   assert.deepEqual(sameChildDeactivations, ["1:301", "1:302"]);
@@ -147,7 +199,7 @@ export function main(): void {
 
   const externallyControlledActivations: number[] = [];
   const externallyControlledDeactivations: number[] = [];
-  const externallyControlled = new SpawnSelectionRuntimeState([{
+  const externallyControlled = createRuntime([{
     id: "seasonal-root",
     maximumActive: 1,
     initialActive: false,
@@ -157,7 +209,7 @@ export function main(): void {
     ],
   }], (candidate) => externallyControlledActivations.push(candidate.spawnId),
   (candidate) => externallyControlledDeactivations.push(candidate.spawnId));
-  externallyControlled.Start(0, () => 0);
+  externallyControlled.Start(() => 0);
   assert.equal(externallyControlled.OwnsGroup("seasonal-root"), true);
   assert.deepEqual(externallyControlledActivations, []);
   assert.equal(externallyControlled.ActivateGroup("seasonal-root", () => 0), true);

@@ -9,9 +9,6 @@
 
 
 
-/**
- * 道具、Buff和技能共用的原子效果类型
- */
 export enum ActionType {
     None = 0,
     ChangeNumeric = 1,
@@ -29,9 +26,6 @@ export enum ActionType {
 
 
 
-/**
- * 命中同一Buff冲突键时的决策
- */
 export enum BuffConflictPolicy {
     Stack = 1,
     Refresh = 2,
@@ -42,9 +36,6 @@ export enum BuffConflictPolicy {
 
 
 
-/**
- * 刷新Buff时的运行状态处理
- */
 export enum BuffRefreshStatePolicy {
     Keep = 1,
     Reset = 2,
@@ -52,9 +43,6 @@ export enum BuffRefreshStatePolicy {
 
 
 
-/**
- * 刷新Buff时的Tick时间轴处理
- */
 export enum BuffRefreshTickPolicy {
     KeepCadence = 1,
     ResetCadence = 2,
@@ -62,9 +50,6 @@ export enum BuffRefreshTickPolicy {
 
 
 
-/**
- * Buff冲突键的来源范围
- */
 export enum BuffStackScope {
     Target = 1,
     Source = 2,
@@ -72,9 +57,6 @@ export enum BuffStackScope {
 
 
 
-/**
- * 配置表运行时重载策略
- */
 export enum ConfigReloadMode {
     Hot = 1,
     Cold = 2,
@@ -82,9 +64,6 @@ export enum ConfigReloadMode {
 
 
 
-/**
- * 任务目标类型
- */
 export enum QuestObjectiveType {
     KillMonster = 1,
     UseItem = 2,
@@ -96,9 +75,6 @@ export enum QuestObjectiveType {
 
 
 
-/**
- * 进行中任务的状态
- */
 export enum QuestStatus {
     InProgress = 1,
     ReadyToTurnIn = 2,
@@ -106,9 +82,6 @@ export enum QuestStatus {
 
 
 
-/**
- * 技能与普通攻击时间线的关系
- */
 export enum SkillAutoAttackPolicy {
     Keep = 1,
     ResetOnStart = 2,
@@ -118,9 +91,6 @@ export enum SkillAutoAttackPolicy {
 
 
 
-/**
- * 技能命中方式
- */
 export enum SkillDelivery {
     Direct = 1,
     Projectile = 2,
@@ -128,9 +98,6 @@ export enum SkillDelivery {
 
 
 
-/**
- * 技能效果目标
- */
 export enum SkillEffectTarget {
     Caster = 1,
     PrimaryTarget = 2,
@@ -138,9 +105,6 @@ export enum SkillEffectTarget {
 
 
 
-/**
- * 施法期间的移动规则
- */
 export enum SkillMovementPolicy {
     Allow = 1,
     InterruptWhileCasting = 2,
@@ -148,9 +112,6 @@ export enum SkillMovementPolicy {
 
 
 
-/**
- * 技能目标关系
- */
 export enum SkillTargetRelation {
     Enemy = 1,
     Friendly = 2,
@@ -158,9 +119,6 @@ export enum SkillTargetRelation {
 
 
 
-/**
- * 地图空间实现
- */
 export enum SpatialMode {
     Grid2D = 1,
     NavMesh3D = 2,
@@ -187,25 +145,10 @@ export class AoiConfig {
         this.detachRangeGrids = _json_.detach_range_grids
     }
 
-    /**
-     * 配置ID
-     */
     readonly id: number
-    /**
-     * 配置名称
-     */
     readonly name: string
-    /**
-     * 每个AOI Grid包含的Cell边长
-     */
     readonly gridSizeCells: number
-    /**
-     * Enter区域边长（AOI Grid，正奇数）
-     */
     readonly enterRangeGrids: number
-    /**
-     * Detach迟滞区域边长（AOI Grid，正奇数）
-     */
     readonly detachRangeGrids: number
 
     resolve(tables:Tables) {
@@ -234,22 +177,10 @@ export class AoiSyncTierConfig {
         this.syncHz = _json_.sync_hz
     }
 
-    /**
-     * 层级ID
-     */
     readonly id: number
-    /**
-     * AOI配置ID
-     */
     readonly aoiConfigId: number
     aoiConfigId_ref: game.AoiConfig | undefined
-    /**
-     * 同步区域边长（AOI Grid，正奇数）
-     */
     readonly rangeGrids: number
-    /**
-     * 该区域内最高同步Hz
-     */
     readonly syncHz: number
 
     resolve(tables:Tables) {
@@ -305,77 +236,23 @@ export class BuffConfig {
         { this.removeActionParams = []; for(let _ele0 of _json_.remove_action_params) { let _e0; _e0 = _ele0; this.removeActionParams.push(_e0);}}
     }
 
-    /**
-     * Buff配置ID
-     */
     readonly id: number
-    /**
-     * 显示名称
-     */
     readonly name: string
-    /**
-     * 详细说明（仅策划/服务端参考，不用于客户端展示）
-     */
     readonly description: string
-    /**
-     * 总时长（秒，0为无限）
-     */
     readonly durationSeconds: number
-    /**
-     * Tick间隔（毫秒，0为无Tick）
-     */
     readonly tickIntervalMs: number
-    /**
-     * 冲突分组ID；相同分组才参与冲突决策
-     */
     readonly stackGroup: number
-    /**
-     * 冲突作用域：Target全来源共享，Source按施法者独立
-     */
     readonly stackScope: BuffStackScope
-    /**
-     * 冲突决策：叠加、刷新、替换、拒绝或高强度覆盖
-     */
     readonly conflictPolicy: BuffConflictPolicy
-    /**
-     * HigherWins比较值；其他策略填0
-     */
     readonly conflictPriority: number
-    /**
-     * 刷新时是否更新Buff来源
-     */
     readonly refreshSource: boolean
-    /**
-     * 刷新时保留或重置下一次Tick时间
-     */
     readonly refreshTickPolicy: BuffRefreshTickPolicy
-    /**
-     * 刷新时保留或重置运行状态
-     */
     readonly refreshRuntimeState: BuffRefreshStatePolicy
-    /**
-     * 添加Action类型
-     */
     readonly addActionType: ActionType
-    /**
-     * 添加Action参数
-     */
     readonly addActionParams: number[]
-    /**
-     * Tick Action类型
-     */
     readonly tickActionType: ActionType
-    /**
-     * Tick Action参数
-     */
     readonly tickActionParams: number[]
-    /**
-     * 移除Action类型
-     */
     readonly removeActionType: ActionType
-    /**
-     * 移除Action参数
-     */
     readonly removeActionParams: number[]
 
     resolve(tables:Tables) {
@@ -413,13 +290,7 @@ export class ConfigTablePolicy {
         this.reloadMode = _json_.reload_mode
     }
 
-    /**
-     * 配置记录类型名称
-     */
     readonly tableName: string
-    /**
-     * 重载策略
-     */
     readonly reloadMode: ConfigReloadMode
 
     resolve(tables:Tables) {
@@ -453,37 +324,13 @@ export class DropTableConfig {
         this.gold = _json_.gold
     }
 
-    /**
-     * 掉落记录ID
-     */
     readonly id: number
-    /**
-     * 掉落表ID
-     */
     readonly dropTableId: number
-    /**
-     * 道具配置ID
-     */
     readonly itemConfigId: number
-    /**
-     * 最小数量
-     */
     readonly minCount: number
-    /**
-     * 最大数量
-     */
     readonly maxCount: number
-    /**
-     * 掉落概率（千分比）
-     */
     readonly chancePermille: number
-    /**
-     * 任务目标ID；0表示普通掉落
-     */
     readonly questObjectiveId: number
-    /**
-     * 铜币数量；0表示道具掉落
-     */
     readonly gold: number
 
     resolve(tables:Tables) {
@@ -525,41 +372,14 @@ export class ItemConfig {
         this.sellPrice = _json_.sell_price
     }
 
-    /**
-     * 配置ID
-     */
     readonly id: number
-    /**
-     * 显示名称
-     */
     readonly name: string
-    /**
-     * 最大堆叠数量
-     */
     readonly maxStack: number
-    /**
-     * 使用效果：0不可用，1添加Buff，2执行Action
-     */
     readonly useEffect: number
-    /**
-     * 使用参数：按效果读取整数列表
-     */
     readonly useParams: number[]
-    /**
-     * 道具自身冷却（毫秒）
-     */
     readonly cooldownMs: number
-    /**
-     * 与技能共享的公共冷却（毫秒）
-     */
     readonly globalCooldownMs: number
-    /**
-     * NPC购买价格（金币）
-     */
     readonly buyPrice: number
-    /**
-     * NPC出售价格（金币）
-     */
     readonly sellPrice: number
 
     resolve(tables:Tables) {
@@ -616,70 +436,22 @@ export class MapConfig {
         this.entryQueueCapacity = _json_.entry_queue_capacity
     }
 
-    /**
-     * 地图ID
-     */
     readonly id: number
-    /**
-     * 地图名称
-     */
     readonly name: string
-    /**
-     * 空间模式
-     */
     readonly spatialMode: SpatialMode
-    /**
-     * 地图X轴Cell数量
-     */
     readonly widthCells: number
-    /**
-     * 地图Z轴Cell数量
-     */
     readonly depthCells: number
-    /**
-     * 每个Cell的米数
-     */
     readonly cellSizeMeters: number
-    /**
-     * 出生点X（米）
-     */
     readonly spawnX: number
-    /**
-     * 出生点Y（米）
-     */
     readonly spawnY: number
-    /**
-     * 出生点Z（米）
-     */
     readonly spawnZ: number
-    /**
-     * 出生朝向Yaw（弧度）
-     */
     readonly spawnYaw: number
-    /**
-     * AOI配置ID
-     */
     readonly aoiConfigId: number
     aoiConfigId_ref: game.AoiConfig | undefined
-    /**
-     * 导航资源标识
-     */
     readonly navigationAsset: string
-    /**
-     * 导航资源版本
-     */
     readonly navigationVersion: string
-    /**
-     * 导航资源SHA-256
-     */
     readonly navigationHash: string
-    /**
-     * 每逻辑Tick最多放行的入图玩家数
-     */
     readonly entryPlayersPerTick: number
-    /**
-     * 地图入图等待队列容量
-     */
     readonly entryQueueCapacity: number
 
     resolve(tables:Tables) {
@@ -727,39 +499,15 @@ export class MonsterAreaConfig {
         this.initialSpawn = _json_.initial_spawn
     }
 
-    /**
-     * 固定刷怪点ID
-     */
     readonly id: number
-    /**
-     * 地图配置ID
-     */
     readonly mapConfigId: number
     mapConfigId_ref: game.MapConfig | undefined
-    /**
-     * 怪物模板ID
-     */
     readonly monsterConfigId: number
     monsterConfigId_ref: game.MonsterConfig | undefined
-    /**
-     * 刷怪点X（米）
-     */
     readonly spawnX: number
-    /**
-     * 刷怪点Y（米）
-     */
     readonly spawnY: number
-    /**
-     * 刷怪点Z（米）
-     */
     readonly spawnZ: number
-    /**
-     * 初始朝向Yaw（弧度）
-     */
     readonly spawnYaw: number
-    /**
-     * 地图创建时是否生成
-     */
     readonly initialSpawn: boolean
 
     resolve(tables:Tables) {
@@ -809,57 +557,18 @@ export class MonsterConfig {
         this.dropTableId = _json_.drop_table_id
     }
 
-    /**
-     * 怪物配置ID
-     */
     readonly id: number
-    /**
-     * 显示名称
-     */
     readonly name: string
-    /**
-     * 客户端模型标识
-     */
     readonly modelId: string
-    /**
-     * 基础最大生命值
-     */
     readonly maxHp: number
-    /**
-     * 基础最大魔法值
-     */
     readonly maxMp: number
-    /**
-     * 基础攻击伤害
-     */
     readonly attackDamage: number
-    /**
-     * 每秒移动米数
-     */
     readonly moveSpeed: number
-    /**
-     * 普通攻击距离（米）
-     */
     readonly attackRange: number
-    /**
-     * 普通攻击间隔（毫秒）
-     */
     readonly attackIntervalMs: number
-    /**
-     * 攻击模式：0被动，1主动
-     */
     readonly attackMode: number
-    /**
-     * 技能配置ID：当前演示0表示普通攻击
-     */
     readonly skillId: number
-    /**
-     * 死亡后重生秒数
-     */
     readonly respawnSeconds: number
-    /**
-     * 掉落表配置ID；0表示不生成掉落
-     */
     readonly dropTableId: number
 
     resolve(tables:Tables) {
@@ -908,47 +617,17 @@ export class PlayerConfig {
         this.attackRange = _json_.attack_range
     }
 
-    /**
-     * 玩家模板ID
-     */
     readonly id: number
-    /**
-     * 初始地图ID
-     */
     readonly initialMapId: number
     initialMapId_ref: game.MapConfig | undefined
-    /**
-     * 初始当前生命值
-     */
     readonly initialHp: number
-    /**
-     * 基础最大生命值
-     */
     readonly maxHp: number
-    /**
-     * 基础每秒移动Cell数量
-     */
     readonly moveSpeed: number
-    /**
-     * 初始道具配置ID
-     */
     readonly initialItemConfigId: number
     initialItemConfigId_ref: game.ItemConfig | undefined
-    /**
-     * 初始道具数量
-     */
     readonly initialItemCount: number
-    /**
-     * 基础最大魔法值
-     */
     readonly maxMp: number
-    /**
-     * 初始当前魔法值
-     */
     readonly initialMp: number
-    /**
-     * 普通攻击距离（米）
-     */
     readonly attackRange: number
 
     resolve(tables:Tables) {
@@ -990,37 +669,13 @@ export class QuestConfig {
         this.minimumLevel = _json_.minimum_level
     }
 
-    /**
-     * 任务配置ID
-     */
     readonly id: number
-    /**
-     * 显示名称
-     */
     readonly name: string
-    /**
-     * 目标配置ID列表
-     */
     readonly objectiveIds: number[]
-    /**
-     * 奖励Action类型
-     */
     readonly rewardActionType: ActionType
-    /**
-     * 奖励Action参数
-     */
     readonly rewardActionParams: number[]
-    /**
-     * 演示玩家首次创建时自动接取
-     */
     readonly autoAccept: boolean
-    /**
-     * 前置任务配置ID列表
-     */
     readonly requiredQuestIds: number[]
-    /**
-     * 最低玩家等级
-     */
     readonly minimumLevel: number
 
     resolve(tables:Tables) {
@@ -1054,25 +709,10 @@ export class QuestObjectiveConfig {
         this.requiredCount = _json_.required_count
     }
 
-    /**
-     * 目标ID
-     */
     readonly id: number
-    /**
-     * 所属任务ID
-     */
     readonly questConfigId: number
-    /**
-     * 目标类型
-     */
     readonly objectiveType: QuestObjectiveType
-    /**
-     * 目标配置ID
-     */
     readonly targetConfigId: number
-    /**
-     * 需求数量
-     */
     readonly requiredCount: number
 
     resolve(tables:Tables) {
@@ -1127,73 +767,22 @@ export class SkillConfig {
         this.channelTicks = _json_.channel_ticks
     }
 
-    /**
-     * 技能配置ID
-     */
     readonly id: number
-    /**
-     * 显示名称
-     */
     readonly name: string
-    /**
-     * 技能说明
-     */
     readonly description: string
-    /**
-     * 目标关系
-     */
     readonly targetRelation: SkillTargetRelation
-    /**
-     * 读条时间（毫秒）
-     */
     readonly castTimeMs: number
-    /**
-     * 技能冷却（毫秒）
-     */
     readonly cooldownMs: number
-    /**
-     * 公共冷却（毫秒）
-     */
     readonly globalCooldownMs: number
-    /**
-     * 施法距离（米）
-     */
     readonly rangeMeters: number
-    /**
-     * 命中方式
-     */
     readonly delivery: SkillDelivery
-    /**
-     * 弹道速度（米/秒；直接命中填0）
-     */
     readonly projectileSpeedMetersPerSecond: number
-    /**
-     * 移动策略
-     */
     readonly movementPolicy: SkillMovementPolicy
-    /**
-     * 平A关系策略
-     */
     readonly autoAttackPolicy: SkillAutoAttackPolicy
-    /**
-     * 完成/发射前是否重校验目标
-     */
     readonly revalidateOnComplete: boolean
-    /**
-     * 目标必须不存在的BuffConfigId；0表示无
-     */
     readonly requiredAbsentBuffConfigId: number
-    /**
-     * 施法完成前允许缓存下一个技能的窗口（毫秒）
-     */
     readonly queueWindowMs: number
-    /**
-     * 引导每跳间隔（毫秒；非引导填0）
-     */
     readonly channelTickMs: number
-    /**
-     * 引导总跳数（非引导填0）
-     */
     readonly channelTicks: number
 
     resolve(tables:Tables) {
@@ -1240,34 +829,13 @@ export class SkillEffectConfig {
         this.description = _json_.description
     }
 
-    /**
-     * 效果行ID
-     */
     readonly id: number
-    /**
-     * 所属技能ID
-     */
     readonly skillId: number
     skillId_ref: game.SkillConfig | undefined
-    /**
-     * 同技能内执行顺序
-     */
     readonly order: number
-    /**
-     * 效果目标
-     */
     readonly target: SkillEffectTarget
-    /**
-     * Action类型
-     */
     readonly actionType: ActionType
-    /**
-     * Action参数
-     */
     readonly actionParams: number[]
-    /**
-     * 效果说明
-     */
     readonly description: string
 
     resolve(tables:Tables) {
@@ -1308,9 +876,6 @@ export class vector2 {
 
 
 export namespace game {
-/**
- * 道具配置
- */
 export class TbItemConfig {
     private _dataMap: Map<number, game.ItemConfig>
     private _dataList: game.ItemConfig[]
@@ -1342,9 +907,6 @@ export class TbItemConfig {
 
 
 export namespace game {
-/**
- * 地图冷配置
- */
 export class TbMapConfig {
     private _dataMap: Map<number, game.MapConfig>
     private _dataList: game.MapConfig[]
@@ -1376,9 +938,6 @@ export class TbMapConfig {
 
 
 export namespace game {
-/**
- * 玩家基础配置
- */
 export class TbPlayerConfig {
     private _dataMap: Map<number, game.PlayerConfig>
     private _dataList: game.PlayerConfig[]
@@ -1410,9 +969,6 @@ export class TbPlayerConfig {
 
 
 export namespace game {
-/**
- * AOI可见性冷配置
- */
 export class TbAoiConfig {
     private _dataMap: Map<number, game.AoiConfig>
     private _dataList: game.AoiConfig[]
@@ -1444,9 +1000,6 @@ export class TbAoiConfig {
 
 
 export namespace game {
-/**
- * AOI同步层级冷配置
- */
 export class TbAoiSyncTierConfig {
     private _dataMap: Map<number, game.AoiSyncTierConfig>
     private _dataList: game.AoiSyncTierConfig[]
@@ -1478,9 +1031,6 @@ export class TbAoiSyncTierConfig {
 
 
 export namespace game {
-/**
- * 配置表冷热策略
- */
 export class TbConfigTablePolicy {
     private _dataMap: Map<string, game.ConfigTablePolicy>
     private _dataList: game.ConfigTablePolicy[]
@@ -1512,9 +1062,6 @@ export class TbConfigTablePolicy {
 
 
 export namespace game {
-/**
- * 怪物模板配置
- */
 export class TbMonsterConfig {
     private _dataMap: Map<number, game.MonsterConfig>
     private _dataList: game.MonsterConfig[]
@@ -1546,9 +1093,6 @@ export class TbMonsterConfig {
 
 
 export namespace game {
-/**
- * 怪物固定刷点配置
- */
 export class TbMonsterAreaConfig {
     private _dataMap: Map<number, game.MonsterAreaConfig>
     private _dataList: game.MonsterAreaConfig[]
@@ -1580,9 +1124,6 @@ export class TbMonsterAreaConfig {
 
 
 export namespace game {
-/**
- * Buff配置
- */
 export class TbBuffConfig {
     private _dataMap: Map<number, game.BuffConfig>
     private _dataList: game.BuffConfig[]
@@ -1614,9 +1155,6 @@ export class TbBuffConfig {
 
 
 export namespace game {
-/**
- * 技能施法规则配置
- */
 export class TbSkillConfig {
     private _dataMap: Map<number, game.SkillConfig>
     private _dataList: game.SkillConfig[]
@@ -1648,9 +1186,6 @@ export class TbSkillConfig {
 
 
 export namespace game {
-/**
- * 技能有序效果配置
- */
 export class TbSkillEffectConfig {
     private _dataMap: Map<number, game.SkillEffectConfig>
     private _dataList: game.SkillEffectConfig[]
@@ -1682,9 +1217,6 @@ export class TbSkillEffectConfig {
 
 
 export namespace game {
-/**
- * 任务配置
- */
 export class TbQuestConfig {
     private _dataMap: Map<number, game.QuestConfig>
     private _dataList: game.QuestConfig[]
@@ -1716,9 +1248,6 @@ export class TbQuestConfig {
 
 
 export namespace game {
-/**
- * 任务目标配置
- */
 export class TbQuestObjectiveConfig {
     private _dataMap: Map<number, game.QuestObjectiveConfig>
     private _dataList: game.QuestObjectiveConfig[]
@@ -1750,9 +1279,6 @@ export class TbQuestObjectiveConfig {
 
 
 export namespace game {
-/**
- * 掉落表配置
- */
 export class TbDropTableConfig {
     private _dataMap: Map<number, game.DropTableConfig>
     private _dataList: game.DropTableConfig[]
@@ -1788,74 +1314,32 @@ type JsonLoader = (file: string) => any
 
 export class Tables {
     private _TbItemConfig: game.TbItemConfig
-    /**
-     * 道具配置
-     */
     get TbItemConfig(): game.TbItemConfig  { return this._TbItemConfig;}
     private _TbMapConfig: game.TbMapConfig
-    /**
-     * 地图冷配置
-     */
     get TbMapConfig(): game.TbMapConfig  { return this._TbMapConfig;}
     private _TbPlayerConfig: game.TbPlayerConfig
-    /**
-     * 玩家基础配置
-     */
     get TbPlayerConfig(): game.TbPlayerConfig  { return this._TbPlayerConfig;}
     private _TbAoiConfig: game.TbAoiConfig
-    /**
-     * AOI可见性冷配置
-     */
     get TbAoiConfig(): game.TbAoiConfig  { return this._TbAoiConfig;}
     private _TbAoiSyncTierConfig: game.TbAoiSyncTierConfig
-    /**
-     * AOI同步层级冷配置
-     */
     get TbAoiSyncTierConfig(): game.TbAoiSyncTierConfig  { return this._TbAoiSyncTierConfig;}
     private _TbConfigTablePolicy: game.TbConfigTablePolicy
-    /**
-     * 配置表冷热策略
-     */
     get TbConfigTablePolicy(): game.TbConfigTablePolicy  { return this._TbConfigTablePolicy;}
     private _TbMonsterConfig: game.TbMonsterConfig
-    /**
-     * 怪物模板配置
-     */
     get TbMonsterConfig(): game.TbMonsterConfig  { return this._TbMonsterConfig;}
     private _TbMonsterAreaConfig: game.TbMonsterAreaConfig
-    /**
-     * 怪物固定刷点配置
-     */
     get TbMonsterAreaConfig(): game.TbMonsterAreaConfig  { return this._TbMonsterAreaConfig;}
     private _TbBuffConfig: game.TbBuffConfig
-    /**
-     * Buff配置
-     */
     get TbBuffConfig(): game.TbBuffConfig  { return this._TbBuffConfig;}
     private _TbSkillConfig: game.TbSkillConfig
-    /**
-     * 技能施法规则配置
-     */
     get TbSkillConfig(): game.TbSkillConfig  { return this._TbSkillConfig;}
     private _TbSkillEffectConfig: game.TbSkillEffectConfig
-    /**
-     * 技能有序效果配置
-     */
     get TbSkillEffectConfig(): game.TbSkillEffectConfig  { return this._TbSkillEffectConfig;}
     private _TbQuestConfig: game.TbQuestConfig
-    /**
-     * 任务配置
-     */
     get TbQuestConfig(): game.TbQuestConfig  { return this._TbQuestConfig;}
     private _TbQuestObjectiveConfig: game.TbQuestObjectiveConfig
-    /**
-     * 任务目标配置
-     */
     get TbQuestObjectiveConfig(): game.TbQuestObjectiveConfig  { return this._TbQuestObjectiveConfig;}
     private _TbDropTableConfig: game.TbDropTableConfig
-    /**
-     * 掉落表配置
-     */
     get TbDropTableConfig(): game.TbDropTableConfig  { return this._TbDropTableConfig;}
 
     constructor(loader: JsonLoader) {

@@ -323,6 +323,14 @@ export {
 } from "./spawn/SpawnSelectionContentProfileComponent";
 export { SpawnSelectionComponent } from "./spawn/SpawnSelectionComponent";
 export {
+  SpawnSelectionEntityKey,
+  SpawnSelectionRuntimeState,
+  type SpawnSelectionCandidateRuntime,
+  type SpawnSelectionCandidateStatus,
+  type SpawnSelectionGroupRuntime,
+  type SpawnSelectionParentLink,
+} from "./spawn/SpawnSelectionRuntimeState";
+export {
   PlayerContentProfileComponent,
   type DeadPlayerAdmissionPolicy,
   type PlayerContentDefinition,

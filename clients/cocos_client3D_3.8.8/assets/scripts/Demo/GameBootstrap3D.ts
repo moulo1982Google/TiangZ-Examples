@@ -618,6 +618,13 @@ export class GameBootstrap3D extends Component {
     this.mindFlayBeam?.destroy();
     this.mindFlayBeam = undefined;
     this.selectedMonsterElement?.remove();
+    this.lootPanel?.remove();
+    this.lootPanel = undefined;
+    this.lootPanelTitle = undefined;
+    this.lootPanelList = undefined;
+    this.lootPanelResult = undefined;
+    this.lootPanelAllButton = undefined;
+    this.lootPanelMonsterId = 0;
     this.playerTradePanel?.Dispose();
     this.playerTradePanel = undefined;
     this.npcInteractionButton?.remove();
@@ -4068,6 +4075,12 @@ export class GameBootstrap3D extends Component {
     this.skillCastErrorText = "";
     this.skillCastErrorUntilMs = 0;
     this.skillRequestInFlight = false;
+    // 冷却与移动确认序号属于上一个会话，换号登录不能沿用。
+    // Cooldowns and the movement ack belong to the previous session and must not carry over.
+    this.skillCooldownEnds.clear();
+    this.itemCooldownEnds.clear();
+    this.skillGlobalCooldownEndAtMs = 0;
+    this.acknowledgedSequence = 0;
     this.lootRequestInFlight = false;
     this.lootInspectInFlight = false;
     this.lootOperationKey = "";
@@ -4142,6 +4155,9 @@ export class GameBootstrap3D extends Component {
       this.gateSocket = result.gateSocket;
       this.mapClient = new MapClient(result.gateSocket);
       this.localUnitId = result.enterMap.unitId;
+      // 新Unit的服务端序号从0开始，旧确认值会让校正推送被丢弃。
+      // A new server unit starts at sequence 0; a stale ack would drop its corrections.
+      this.acknowledgedSequence = 0;
       this.currentMapId = result.enterMap.mapId;
       this.currentMapInstanceId = result.enterMap.mapInstanceId;
       this.starterDungeonCooldownEndAtMs = result.enterMap.starterDungeonCooldownEndAtMs;
@@ -4150,6 +4166,7 @@ export class GameBootstrap3D extends Component {
       this.updateDungeonButtons();
       this.playerGold = result.enterMap.gold;
       this.itemCooldownEnds.clear();
+      this.skillCooldownEnds.clear();
       this.skillGlobalCooldownEndAtMs = 0;
       this.buffStateStore.Clear();
       for (const entity of result.enterMap.entities) this.buffStateStore.ApplySnapshot(entity);
@@ -4218,6 +4235,13 @@ export class GameBootstrap3D extends Component {
       return true;
     } catch (error) {
       const message = this.formatLoginError(error);
+      if (this.gateSocket) {
+        // Gate会话已建立但进图未完成：整体撤回，避免重试时旧连接关闭触发回登录并关掉新的登录连接。
+        // Gate session exists but map entry did not finish: tear it down so a retry is not
+        // cancelled when the old connection's close sends the client back to login.
+        this.returnToLogin(message, "进入Map 100失败");
+        return false;
+      }
       this.setStatus(`进入Map 100失败：${message}`);
       this.setLoginStatus(message, true);
       return false;
@@ -4240,12 +4264,23 @@ export class GameBootstrap3D extends Component {
     this.dungeonTransitionInFlight = true;
     this.updateDungeonButtons();
     try {
-      const result = this.currentMapId === STARTER_DUNGEON_MAP_ID
-        ? await flow.enterMap(STARTER_DUNGEON_EXIT_MAP_ID, BigInt(STARTER_DUNGEON_EXIT_MAP_ID))
-        : await flow.enterStarterDungeon(CreateOperationId("starter-dungeon"));
-      await this.applyMapTransition(result.enterMap, result.mapReady);
-    } catch (error) {
-      this.setStatus(`副本切换失败：${error instanceof Error ? error.message : String(error)}`);
+      let result: Awaited<ReturnType<typeof flow.enterMap>>;
+      try {
+        result = this.currentMapId === STARTER_DUNGEON_MAP_ID
+          ? await flow.enterMap(STARTER_DUNGEON_EXIT_MAP_ID, BigInt(STARTER_DUNGEON_EXIT_MAP_ID))
+          : await flow.enterStarterDungeon(CreateOperationId("starter-dungeon"));
+      } catch (error) {
+        this.setStatus(`副本切换失败：${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      try {
+        await this.applyMapTransition(result.enterMap, result.mapReady);
+      } catch (error) {
+        // 服务端已切图，客户端投影不完整；回到登录重新取得完整权威快照。
+        // The server already moved the player and the client projection is incomplete;
+        // return to login to obtain a full authoritative snapshot.
+        this.returnToLogin(`地图同步未完成：${error instanceof Error ? error.message : String(error)}`, "副本切换失败");
+      }
     } finally {
       this.dungeonTransitionInFlight = false;
       this.updateDungeonButtons();
@@ -4284,6 +4319,7 @@ export class GameBootstrap3D extends Component {
     this.autoAttackTargetUnitId = 0;
 
     this.localUnitId = enterMap.unitId;
+    this.acknowledgedSequence = 0;
     this.currentMapId = enterMap.mapId;
     this.currentMapInstanceId = enterMap.mapInstanceId;
     this.playerGold = enterMap.gold;

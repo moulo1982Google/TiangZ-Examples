@@ -2,6 +2,7 @@ import { Component, component, lifecycle } from "#tiangz/core";
 import type { InteractableComponent } from "../interactable/InteractableComponent";
 import type { MonsterComponent } from "../monster/MonsterComponent";
 import type { SpawnSelectionEntityCandidateKindValue } from "./SpawnSelectionContentProfileComponent";
+import type { SpawnSelectionRuntimeState } from "./SpawnSelectionRuntimeState";
 
 export interface SpawnSelectionComponent {
   Owns(kind: SpawnSelectionEntityCandidateKindValue, spawnId: number): boolean;
@@ -21,6 +22,6 @@ export class SpawnSelectionComponent extends Component<[
   monster: MonsterComponent,
   interactable: InteractableComponent,
 ]> {
-  /** 热更实现拥有的中立状态机，不暴露到稳定 API。 / Neutral state-machine storage owned by the hotfix implementation and hidden from Stable API. */
-  protected runtimeState: unknown;
+  /** 刷点选择的稳定状态；选择行为在 Hotfix，热更后继续沿用同一实例。 / Stable spawn-selection state; behavior lives in Hotfix and keeps using this instance after a hot reload. */
+  protected runtimeState: SpawnSelectionRuntimeState | undefined;
 }

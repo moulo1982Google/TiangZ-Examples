@@ -1,7 +1,7 @@
 {
   "formatVersion": 2,
-  "schemaFingerprint": "05aa5cdaaf6c23e94862fe7b17fa59539a8c6768714bbaf9cd12dd4f15574430",
-  "clientSchemaFingerprint": "72b6524b2e54728aca67c5da3554f6ba4682a199191e814f27deab17fd8c5d9d",
+  "schemaFingerprint": "1cdb89be28ecd65c062802f4073224a367b573134370a05b9429e4a993620419",
+  "clientSchemaFingerprint": "5e635f892e52a8f684edab3ef3057f4d25813e1bb89a8813b7ce10c4164b97f7",
   "dataFingerprint": "f71315d85a9c120fb7cb6471ce08959eb058d851d5c486ec43943f34ea41adc6",
   "hotDataFingerprint": "ea97a6ca1d27b170667b603cd097d09f7d64d2af9b8169cc49b3c93785557ec1",
   "coldDataFingerprint": "52ce790044f8fbc788dddceda42641b1cb4f6452caa4d6acc3f27dcca8e45d82",

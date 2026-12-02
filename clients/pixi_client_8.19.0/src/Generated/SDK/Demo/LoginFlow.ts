@@ -235,7 +235,9 @@ export class LoginFlow {
   }
 
   private notifySessionReplaced(message: G2C_SessionReplaced): void {
-    for (const handler of [...this.sessionReplacedHandlers]) {
+    // Cocos 3.8.8 Web可能把Set展开错误降级成`[].concat(set)`；用Array.from复制快照。
+    // Cocos 3.8.8 Web may lower a Set spread into `[].concat(set)`; copy with Array.from instead.
+    for (const handler of Array.from(this.sessionReplacedHandlers)) {
       try {
         handler(message);
       } catch (error) {
