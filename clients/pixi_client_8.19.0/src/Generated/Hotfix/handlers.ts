@@ -9,3 +9,4 @@ import "../../Map/Handlers/G2C_EntityMoveHandler";
 import "../../Map/Handlers/G2C_EntityNumericHandler";
 import "../../Map/Handlers/G2C_EntityStateHandler";
 import "../../Map/Handlers/G2C_ItemChangedHandler";
+import "../../Map/Handlers/G2C_SeamlessZoneHandoffHandler";

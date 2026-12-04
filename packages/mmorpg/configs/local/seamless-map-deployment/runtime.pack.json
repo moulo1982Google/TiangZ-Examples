@@ -1,0 +1,34 @@
+{
+  "formatVersion": 1,
+  "id": "org.tiangz.mmorpg.map-deployment",
+  "ownerModuleId": "org.tiangz.mmorpg",
+  "contentHash": "e1b58e591608a8d3dde4593444bc2aecab6a49fb60e81d30da0e8e0507cebad8",
+  "source": "packages/mmorpg/configs/local/seamless-map-deployment.json",
+  "payload": {
+    "formatVersion": 1,
+    "mapHosts": [
+      {
+        "sceneName": "map_1",
+        "staticMapIds": [
+          1,
+          101
+        ],
+        "acceptDynamicMaps": true
+      },
+      {
+        "sceneName": "map_2",
+        "staticMapIds": [
+          2,
+          100,
+          201
+        ],
+        "acceptDynamicMaps": true
+      },
+      {
+        "sceneName": "dungeon_1",
+        "staticMapIds": [],
+        "acceptDynamicMaps": true
+      }
+    ]
+  }
+}

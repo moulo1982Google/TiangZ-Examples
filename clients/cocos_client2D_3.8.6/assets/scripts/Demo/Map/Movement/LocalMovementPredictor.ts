@@ -58,6 +58,8 @@ export class LocalMovementPredictor {
   private sequence = 0;
   private acknowledgedSequence = 0;
   private facing: Facing;
+  private mapWidthCells: number | undefined;
+  private mapDepthCells: number | undefined;
 
   constructor(
     cellX: number,
@@ -71,6 +73,35 @@ export class LocalMovementPredictor {
     this.targetCellX = cellX;
     this.targetCellZ = cellZ;
     this.facing = normalizeFacing(facing);
+    this.mapWidthCells = options.mapWidthCells;
+    this.mapDepthCells = options.mapDepthCells;
+  }
+
+  /**
+   * 跨 Zone 无缝热切时原地平移本地预测格坐标并保留亚格相位、单调序号与移动意图，随后补发一次当前输入兜底。
+   * Rebases local prediction cells in-place across a seamless zone handoff while preserving sub-cell phase, monotonic sequence, and active input.
+   */
+  rebaseZoneOrigin(
+    deltaCellX: number,
+    deltaCellZ: number,
+    mapWidthCells?: number,
+    mapDepthCells?: number,
+    serverSequence?: number,
+  ): void {
+    this.currentCellX += deltaCellX;
+    this.currentCellZ += deltaCellZ;
+    this.targetCellX += deltaCellX;
+    this.targetCellZ += deltaCellZ;
+    if (mapWidthCells !== undefined) this.mapWidthCells = mapWidthCells;
+    if (mapDepthCells !== undefined) this.mapDepthCells = mapDepthCells;
+    if (serverSequence !== undefined && serverSequence > this.sequence) {
+      this.sequence = serverSequence;
+    }
+    if (serverSequence !== undefined && serverSequence > this.acknowledgedSequence) {
+      this.acknowledgedSequence = serverSequence;
+    }
+    this.heartbeatElapsed = 0;
+    this.emitState(this.desiredInput);
   }
 
   setInput(input: MovementInput): void {
@@ -171,8 +202,8 @@ export class LocalMovementPredictor {
     if (!canOccupyCell(
       targetX,
       targetZ,
-      this.options.mapWidthCells,
-      this.options.mapDepthCells,
+      this.mapWidthCells,
+      this.mapDepthCells,
     )) return false;
     this.targetCellX = targetX;
     this.targetCellZ = targetZ;

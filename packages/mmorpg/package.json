@@ -8,6 +8,7 @@
     "build": "node tools/workspace.mjs build",
     "check": "node tools/workspace.mjs check",
     "start": "node tools/workspace.mjs start",
+    "start:seamless": "node tools/workspace.mjs start-seamless",
     "smoke": "node tools/workspace.mjs smoke"
   }
 }

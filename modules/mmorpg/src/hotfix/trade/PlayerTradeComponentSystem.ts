@@ -47,6 +47,7 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
   }
 
   Request(requester: PlayerUnit, targetUnitId: number): Promise<PlayerTradeSnapshot> {
+    this.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(requester);
     const target = this.requirePlayer(targetUnitId);
     if (target === requester) throw new RpcError(GameErrCode.TradeTargetInvalid, "cannot trade with self");
     this.requireAvailable(requester);
@@ -125,13 +126,17 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
 
   async Confirm(player: PlayerUnit, tradeId: string): Promise<M2C_ConfirmPlayerTrade> {
     const session = this.requireSessionFor(player, tradeId);
-    const other = this.requireOtherPlayer(session, player);
     if (session.phase === PlayerTradePhase.Committing) {
       if (this.activeCommits.has(tradeId)) {
         throw new RpcError(GameErrCode.TradeStateInvalid, "trade commit is already in progress");
       }
+      const other = this.tryOtherPlayer(session, player);
+      if (!other || other.IsDisposed) {
+        return this.recoverOrphanedCommittingSession(session, player);
+      }
       return this.commitSession(session, player, other);
     }
+    const other = this.requireOtherPlayer(session, player);
     if (session.phase !== PlayerTradePhase.Open) {
       throw new RpcError(GameErrCode.TradeStateInvalid, "trade cannot be confirmed in its current phase");
     }
@@ -172,6 +177,21 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
     if (this.tradeIdByCharacterId.has(player.CharacterId)) {
       throw new RpcError(GameErrCode.TradeBusy, "cancel the active trade before leaving the map");
     }
+  }
+
+  /** 无缝跨界前安全收尾交易：Committing 阶段延后重试，Invited/Open 自动取消。 / Safely prepares trade state for seamless handoff: defers Committing trades and cancels Invited/Open sessions. */
+  PrepareSeamlessLeave(player: PlayerUnit): void {
+    const tradeId = this.tradeIdByCharacterId.get(player.CharacterId);
+    if (!tradeId) return;
+    const session = this.sessions.get(tradeId);
+    if (!session || session.phase === PlayerTradePhase.Closed) return;
+    if (session.phase === PlayerTradePhase.Committing) {
+      throw new RpcError(
+        GameErrCode.SeamlessHandoffDeferredBusy,
+        "committing trade defers seamless handoff",
+      );
+    }
+    this.PlayerLeaving(player);
   }
 
   /** 下线和强制移除路径调用；提交中的交易保持到结果明确，其他阶段立即取消。 / Called by offline and forced-removal paths; committing trades remain until resolved, while other phases cancel immediately. */
@@ -271,6 +291,9 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
         other,
         async (lockedOther) => {
           if (lockedOther !== other || lockedOther.IsDisposed) {
+            if (session.commitPayload) {
+              return this.recoverOrphanedCommittingSessionLocked(session, caller);
+            }
             throw new RpcError(GameErrCode.TradeTargetInvalid, `trade participant left: ${other.UnitId}`);
           }
           await this.publishChanged(session, requester, target);
@@ -278,6 +301,10 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
         },
       );
     } catch (error) {
+      // 若已冻结持久化载荷且对端在进入邮箱前离图/销毁，直接转入单边回执恢复，免去客户端额外重试。
+      if (session.commitPayload && (other.IsDisposed || (typeof this.tryOtherPlayer === "function" && !this.tryOtherPlayer(session, caller)))) {
+        return await this.recoverOrphanedCommittingSessionLocked(session, caller);
+      }
       // 计划失败尚未触库，结束会话；已冻结持久化载荷必须保留恢复语义。
       // Planning failed before storage; frozen persistence payloads retain recovery semantics.
       if (!session.commitPayload && this.sessions.has(session.tradeId)) {
@@ -296,18 +323,72 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
    * Executes the durable commit only while both participant mailboxes are held.
    * No trade-state mutation may be introduced outside this boundary.
    */
+  private async recoverOrphanedCommittingSession(
+    session: PlayerTradeSession,
+    player: PlayerUnit,
+  ): Promise<M2C_ConfirmPlayerTrade> {
+    this.activeCommits.add(session.tradeId);
+    try {
+      return await this.recoverOrphanedCommittingSessionLocked(session, player);
+    } finally {
+      this.activeCommits.delete(session.tradeId);
+    }
+  }
+
+  private async recoverOrphanedCommittingSessionLocked(
+    session: PlayerTradeSession,
+    player: PlayerUnit,
+  ): Promise<M2C_ConfirmPlayerTrade> {
+    const otherCharacterId = session.requesterCharacterId === player.CharacterId
+      ? session.targetCharacterId
+      : session.requesterCharacterId;
+    const persistence = player.GetComponent(PlayerPersistenceComponent);
+    const stored = await persistence.ReadHistoricalMultiTransaction(
+      session.operationId,
+      otherCharacterId,
+      ["inventory", "wallet"],
+    );
+    if (!stored) {
+      persistence.ClearUncertainOperation?.(session.operationId);
+      session.phase = PlayerTradePhase.Closed;
+      this.removeSession(session);
+      await this.publishClosed(session, PlayerTradeCloseReason.Conflict, false, player, undefined).catch(() => undefined);
+      throw new RpcError(GameErrCode.TradeInventoryChanged, "trade did not commit before partner left");
+    }
+    const durable = DecodePlayerTradeReceipt(stored.result);
+    if (
+      durable.tradeId !== session.tradeId ||
+      durable.requester.characterId !== session.requesterCharacterId ||
+      durable.target.characterId !== session.targetCharacterId
+    ) {
+      throw new RpcError(GameErrCode.TradeStateInvalid, "trade receipt identity mismatch");
+    }
+    const participant = durable.requester.characterId === player.CharacterId
+      ? durable.requester
+      : durable.target;
+    persistence.ApplyRecoveredMultiTransactionReceipt?.(session.operationId, stored);
+    this.applyParticipant(player, participant);
+    session.phase = PlayerTradePhase.Closed;
+    const snapshot = this.toSnapshot(session);
+    this.removeSession(session);
+    await this.publishClosedBestEffort(session, PlayerTradeCloseReason.Committed, true, player, undefined);
+    return { trade: snapshot, committed: true };
+  }
+
   private async commitSessionWithBothMailboxes(
     session: PlayerTradeSession,
     requester: PlayerUnit,
     target: PlayerUnit,
   ): Promise<M2C_ConfirmPlayerTrade> {
-    this.requireNearby(requester, target);
+    const storedPayload = session.commitPayload;
+    if (!storedPayload) {
+      this.requireNearby(requester, target);
+    }
     const requesterPersistence = requester.GetComponent(PlayerPersistenceComponent);
     const targetPersistence = target.GetComponent(PlayerPersistenceComponent);
     const persistences = [requesterPersistence, targetPersistence] as const;
     let receipt: PlayerTradeReceipt;
     let encoded: Uint8Array;
-    const storedPayload = session.commitPayload;
     if (storedPayload) {
       encoded = storedPayload.slice();
       receipt = DecodePlayerTradeReceipt(encoded);
@@ -358,6 +439,8 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
       } catch (error) {
         durable = await this.tryLoadCommittedReceipt(session, persistences);
         if (!durable) {
+          requesterPersistence.ClearUncertainOperation?.(session.operationId);
+          targetPersistence.ClearUncertainOperation?.(session.operationId);
           session.phase = PlayerTradePhase.Closed;
           this.removeSession(session);
           await this.publishClosed(
@@ -566,12 +649,11 @@ export class PlayerTradeComponentSystem extends PlayerTradeComponent {
     reason: number,
     committed: boolean,
     left: PlayerUnit,
-    right: PlayerUnit,
+    right: PlayerUnit | undefined,
   ): Promise<void> {
-    const results = await Promise.allSettled([
-      this.publishClosed(session, reason, committed, left, undefined),
-      this.publishClosed(session, reason, committed, right, undefined),
-    ]);
+    const tasks = [this.publishClosed(session, reason, committed, left, undefined)];
+    if (right) tasks.push(this.publishClosed(session, reason, committed, right, undefined));
+    const results = await Promise.allSettled(tasks);
     for (const result of results) {
       if (result.status === "rejected") {
         this.DomainScene().logger.error("committed player trade close publish failed", {

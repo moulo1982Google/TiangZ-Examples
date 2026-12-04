@@ -40,6 +40,8 @@ export const InnerMessage = {
   MM2S_ListPublicMaps: 20075,
   MM2M_ReservePublicMap: 20076,
   M2MM_ReservePublicMap: 20077,
+  MM2M_ReleasePublicMapReservation: 20084,
+  M2MM_ReleasePublicMapReservation: 20085,
   MM2M_PublicMapStatus: 20078,
   M2MM_PublicMapStatus: 20079,
   M2MM_CreateAssignedDynamicMap: 20059,
@@ -78,6 +80,8 @@ export const InnerMessage = {
   MM2S_PartyAction: 20081,
   S2M_InspectDynamicMap: 20082,
   M2S_InspectDynamicMap: 20083,
+  M2G_RequestSeamlessHandoff: 20086,
+  S2MM_RecordZoneCrossing: 20087,
 } as const;
 
 export const OuterMessage = {
@@ -193,6 +197,9 @@ export const OuterMessage = {
   M2C_CancelSkill: 10109,
   C2M_InvokeUnitAction: 10110,
   M2C_InvokeUnitAction: 10111,
+  G2C_SeamlessZoneHandoff: 10116,
+  C2G_SyncPartyShard: 10117,
+  G2C_SyncPartyShard: 10118,
 } as const;
 
 export const MsgCode = {

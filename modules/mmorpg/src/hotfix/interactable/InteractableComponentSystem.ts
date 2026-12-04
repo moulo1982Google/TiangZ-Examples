@@ -142,6 +142,7 @@ export class InteractableComponentSystem extends InteractableComponent {
     interactableUnitId: number,
     clientOperationId: string,
   ): Promise<M2C_UseInteractable> {
+    this.map?.RequireClientViewSynchronized?.(player);
     const candidate = this.interactables.get(interactableUnitId);
     if (candidate?.InteractionEnabled === false) {
       throw new RpcError(

@@ -15,13 +15,13 @@
   "locks": {
     "opcode": {
       "path": "proto/opcode.lock.json",
-      "sha256": "cb2b5fa48d5dd3aca1fd03fee4daa9d560c6002870e7e6bedc9a228c6280fbc9",
-      "entries": 208
+      "sha256": "1aaa249827c45b1028dc509a61eecd300be91affce26b8dea992173f1ecc283c",
+      "entries": 215
     },
     "schema": {
       "path": "proto/schema.lock.json",
-      "sha256": "67be65ed9a3f674c14d449429e9244a80662d350927b7d768f6bfadefe77f552",
-      "entries": 245
+      "sha256": "1a8e2c6b76bbc9535c61ff5cfde825e64129de8a225e474f0d59c42b435b39c2",
+      "entries": 253
     }
   },
   "outputs": {

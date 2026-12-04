@@ -52,6 +52,7 @@ import type {
   G2C_SkillImpact,
   G2C_SkillProjectile,
   G2C_QuestProgress,
+  G2C_SeamlessZoneHandoff,
   G2C_SessionReplaced,
   LootDropSnapshot,
   ItemSnapshot,
@@ -297,6 +298,9 @@ export class GameBootstrap3D extends Component {
   private player!: Node;
   private playerVisual?: PlayerCharacterVisual3D;
   private targetMarker!: Node;
+  private zoneEnvironmentRoot!: Node;
+  private zoneGroundMaterial?: Material;
+  private seamlessSeamStrip?: Node;
   private dynamicDoor!: Node;
   private pathRoot!: Node;
   private statusElement?: HTMLElement;
@@ -430,6 +434,13 @@ export class GameBootstrap3D extends Component {
   private localUnitId = 0;
   private currentMapId = 0;
   private currentMapInstanceId = 0n;
+  private worldId = 0;
+  private currentChannelId = 0;
+  private zoneOriginX = 0;
+  private zoneOriginY = 0;
+  private zoneOriginZ = 0;
+  private seamlessHandoffEpoch = 0;
+  private navigationContextEpoch = 0;
   private currentAccount = "";
   private dungeonTransitionInFlight = false;
   private navigationSequence = 0;
@@ -685,8 +696,12 @@ export class GameBootstrap3D extends Component {
 
     const world = new Node("NavigationGraybox");
     scene.addChild(world);
-    world.addChild(createBox("Ground", 48, 0.2, 48, new Color(52, 72, 68, 255), 0, -0.1, 0));
-    world.addChild(createBox("Obstacle", 6, 3, 10, new Color(115, 96, 78, 255), 0, 1.5, 0));
+    this.zoneEnvironmentRoot = new Node("ZoneEnvironment");
+    world.addChild(this.zoneEnvironmentRoot);
+    const groundNode = createBox("Ground", 48, 0.2, 48, new Color(52, 72, 68, 255), 0, -0.1, 0);
+    this.zoneGroundMaterial = groundNode.getComponent(MeshRenderer)?.sharedMaterial ?? undefined;
+    this.zoneEnvironmentRoot.addChild(groundNode);
+    this.zoneEnvironmentRoot.addChild(createBox("Obstacle", 6, 3, 10, new Color(115, 96, 78, 255), 0, 1.5, 0));
     this.dynamicDoor = createBox(
       "DynamicDoor",
       8,
@@ -698,8 +713,12 @@ export class GameBootstrap3D extends Component {
       DEMO_DOOR_CENTER_Z,
     );
     this.dynamicDoor.active = false;
-    world.addChild(this.dynamicDoor);
-    addGridLines(world);
+    this.zoneEnvironmentRoot.addChild(this.dynamicDoor);
+    addGridLines(this.zoneEnvironmentRoot);
+
+    this.seamlessSeamStrip = createBox("SeamlessSeam", 0.18, 0.06, 48, new Color(244, 211, 94, 255), 19, 0.03, 0);
+    this.seamlessSeamStrip.active = false;
+    world.addChild(this.seamlessSeamStrip);
 
     this.pathRoot = new Node("PathMarkers");
     world.addChild(this.pathRoot);
@@ -4060,11 +4079,17 @@ export class GameBootstrap3D extends Component {
     this.localUnitId = 0;
     this.currentMapId = 0;
     this.currentMapInstanceId = 0n;
+    this.seamlessHandoffEpoch = 0;
+    this.navigationContextEpoch += 1;
+    this.applyWorldZoneMetadata(0, 0, 0, 0, 0, 0);
     this.currentAccount = "";
     this.updateDungeonButtons();
     if (this.playerOverheadHud?.nameLabel) this.playerOverheadHud.nameLabel.string = "玩家";
     this.path.length = 0;
     this.pathIndex = 0;
+    this.queryingPath = false;
+    this.inputRequestInFlight = false;
+    this.drawPath([]);
     this.targetMarker.active = false;
     this.autoAttackEnabled = false;
     this.autoAttackTargetUnitId = 0;
@@ -4142,24 +4167,37 @@ export class GameBootstrap3D extends Component {
         password,
         MAP_ID,
         (message) => this.setStatus(message),
+        undefined,
+        { supportsSeamlessHandoff: true },
       );
-      const config = GameConfigs.MapConfig.Get(MAP_ID);
+      const config = GameConfigs.MapConfig.TryGet(result.enterMap.mapId) ?? GameConfigs.MapConfig.Get(MAP_ID);
       if (
         config.spatialMode !== SpatialMode.NavMesh3D ||
         result.enterMap.spatialMode !== SpatialMode.NavMesh3D ||
         result.enterMap.navigationVersion !== config.navigationVersion ||
         result.enterMap.navigationHash !== config.navigationHash
       ) {
-        throw new Error("Map 100导航资源指纹与客户端冷配置不一致");
+        throw new Error(`Map ${result.enterMap.mapId}导航资源指纹与客户端冷配置不一致`);
       }
       this.gateSocket = result.gateSocket;
       this.mapClient = new MapClient(result.gateSocket);
       this.localUnitId = result.enterMap.unitId;
+      this.seamlessHandoffEpoch = 0;
+      this.navigationContextEpoch += 1;
+      this.navigationSequence = 0;
       // 新Unit的服务端序号从0开始，旧确认值会让校正推送被丢弃。
       // A new server unit starts at sequence 0; a stale ack would drop its corrections.
       this.acknowledgedSequence = 0;
       this.currentMapId = result.enterMap.mapId;
       this.currentMapInstanceId = result.enterMap.mapInstanceId;
+      this.applyWorldZoneMetadata(
+        result.enterMap.worldId ?? 0,
+        result.enterMap.mapId,
+        result.enterMap.channelId ?? 0,
+        result.enterMap.zoneOriginX ?? 0,
+        result.enterMap.zoneOriginY ?? 0,
+        result.enterMap.zoneOriginZ ?? 0,
+      );
       this.starterDungeonCooldownEndAtMs = result.enterMap.starterDungeonCooldownEndAtMs;
       this.dungeonHudSignature = "";
       this.currentAccount = account;
@@ -4194,7 +4232,7 @@ export class GameBootstrap3D extends Component {
       if (localEntity) this.ApplyLocalSnapshotNumerics(localEntity);
       this.updatePlayerStatsHud();
       this.playerSpeedMetersPerSecond = localEntity?.speedCellsPerSecond ?? this.playerSpeedMetersPerSecond;
-      this.authoritativeFoot.set(result.enterMap.x, result.enterMap.y, result.enterMap.z);
+      this.authoritativeFoot.set(this.localToScene(result.enterMap.x, result.enterMap.y, result.enterMap.z));
       this.playerYaw = localEntity?.yaw ?? 0;
       this.authoritativeYaw = this.playerYaw;
       this.cameraYaw = this.playerYaw;
@@ -4221,9 +4259,11 @@ export class GameBootstrap3D extends Component {
         (entity) => entity.entityType === ENTITY_TYPE_MONSTER,
       ).length;
       this.ApplyDemoDoorState(snapshotReady.demoDoorClosed);
+      const mapDisplayName = this.resolveMapDisplayName(result.enterMap.mapId);
+      const zoneShardBanner = this.formatZoneShardBanner();
       this.setStatus(
-        `${account} / Unit ${result.enterMap.unitId} / ${config.name}\n` +
-        `NavMesh ${config.navigationVersion} 已加载\n` +
+        `${account} / Unit ${result.enterMap.unitId} / ${mapDisplayName}${zoneShardBanner ? ` (${zoneShardBanner})` : ""}\n` +
+        `NavMesh ${config.navigationVersion} 已加载${this.worldId > 0 ? "（越过东侧金色接缝 x=19 自动无缝跨区）" : ""}\n` +
         `实体 ${visibleEntities.length} / 怪物 ${monsterCount}\n` +
         (this.isMobileLayout()
           ? "手机：左下摇杆移动/转向，右侧拖动环视，双指缩放；地面寻路暂时关闭；靠近紫色NPC点交互"
@@ -4267,7 +4307,7 @@ export class GameBootstrap3D extends Component {
       let result: Awaited<ReturnType<typeof flow.enterMap>>;
       try {
         result = this.currentMapId === STARTER_DUNGEON_MAP_ID
-          ? await flow.enterMap(STARTER_DUNGEON_EXIT_MAP_ID, BigInt(STARTER_DUNGEON_EXIT_MAP_ID))
+          ? await this.enterOutdoorMapFromDungeon(flow, STARTER_DUNGEON_EXIT_MAP_ID)
           : await flow.enterStarterDungeon(CreateOperationId("starter-dungeon"));
       } catch (error) {
         this.setStatus(`副本切换失败：${error instanceof Error ? error.message : String(error)}`);
@@ -4293,7 +4333,7 @@ export class GameBootstrap3D extends Component {
     if (mapReady.mapId !== enterMap.mapId || mapReady.unitId !== enterMap.unitId) {
       throw new Error("MapReady与进图快照不一致");
     }
-    const config = GameConfigs.MapConfig.Get(enterMap.mapId);
+    const config = GameConfigs.MapConfig.TryGet(enterMap.mapId) ?? GameConfigs.MapConfig.Get(MAP_ID);
     if (config.spatialMode !== enterMap.spatialMode ||
       config.navigationVersion !== enterMap.navigationVersion ||
       config.navigationHash !== enterMap.navigationHash) {
@@ -4314,14 +4354,27 @@ export class GameBootstrap3D extends Component {
     this.remotePlayers.clear();
     this.path.length = 0;
     this.pathIndex = 0;
+    this.queryingPath = false;
+    this.inputRequestInFlight = false;
+    this.drawPath([]);
     this.targetMarker.active = false;
     this.autoAttackEnabled = false;
     this.autoAttackTargetUnitId = 0;
 
     this.localUnitId = enterMap.unitId;
+    this.navigationContextEpoch += 1;
+    this.navigationSequence = 0;
     this.acknowledgedSequence = 0;
     this.currentMapId = enterMap.mapId;
     this.currentMapInstanceId = enterMap.mapInstanceId;
+    this.applyWorldZoneMetadata(
+      enterMap.worldId ?? 0,
+      enterMap.mapId,
+      enterMap.channelId ?? 0,
+      enterMap.zoneOriginX ?? 0,
+      enterMap.zoneOriginY ?? 0,
+      enterMap.zoneOriginZ ?? 0,
+    );
     this.playerGold = enterMap.gold;
     this.starterDungeonCooldownEndAtMs = enterMap.starterDungeonCooldownEndAtMs;
     this.dungeonHudSignature = "";
@@ -4342,7 +4395,7 @@ export class GameBootstrap3D extends Component {
     this.localNumericServerTicks.clear();
     if (localEntity) this.ApplyLocalSnapshotNumerics(localEntity);
     if (this.playerOverheadHud?.nameLabel) this.playerOverheadHud.nameLabel.string = localEntity?.displayName || this.currentAccount;
-    this.authoritativeFoot.set(enterMap.x, enterMap.y, enterMap.z);
+    this.authoritativeFoot.set(this.localToScene(enterMap.x, enterMap.y, enterMap.z));
     this.playerYaw = localEntity?.yaw ?? 0;
     this.authoritativeYaw = this.playerYaw;
     this.cameraYaw = this.playerYaw;
@@ -4361,7 +4414,7 @@ export class GameBootstrap3D extends Component {
       visibleEntities = initialSnapshot.enters;
       this.ApplyAoiDelta(initialSnapshot);
     }
-    this.ApplyDemoDoorState(enterMap.mapId === MAP_ID && snapshotReady.demoDoorClosed);
+    this.ApplyDemoDoorState(this.hasDemoDoorOnMap(enterMap.mapId) && snapshotReady.demoDoorClosed);
     this.updatePlayerStatsHud();
     this.updateBuffHud();
     this.updateInventoryHud();
@@ -4372,11 +4425,207 @@ export class GameBootstrap3D extends Component {
       entity.entityType === ENTITY_TYPE_MONSTER && entity.configId === 3 && entity.alive
     ).length;
     this.setStatus(
-      `${this.currentAccount} / ${config.name} / 实例 ${enterMap.mapInstanceId}\n` +
+      `${this.currentAccount} / ${this.resolveMapDisplayName(enterMap.mapId)} / 实例 ${enterMap.mapInstanceId}\n` +
       (enterMap.mapId === STARTER_DUNGEON_MAP_ID
         ? `Boss ${bossCount > 0 ? "已出现" : "等待视野同步"}，击杀奖励120经验`
         : "已返回Starter野外地图"),
     );
+  }
+
+  /** 在公共分片已启用时优先返回活跃野外分片，未配置时回退静态实例。 / Enters the active public shard when configured, falling back to the static map on 10073. */
+  private async enterOutdoorMapFromDungeon(
+    flow: LoginFlow,
+    mapConfigId: number,
+  ): Promise<Awaited<ReturnType<typeof flow.enterMap>>> {
+    const socket = this.gateSocket;
+    if (!socket) throw new Error("Gate连接已经断开");
+    const gate = new GateClient(socket);
+    let resolveReady!: (ready: { mapId: number; unitId: number }) => void;
+    let rejectReady!: (reason: unknown) => void;
+    const mapReadyPromise = new Promise<{ mapId: number; unitId: number }>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    // Suppress unhandled rejection if enterPublicMap fails before we await mapReadyPromise.
+    mapReadyPromise.catch(() => undefined);
+    const timer = setTimeout(() => rejectReady(new Error("timed out waiting for MapReady")), 10_000);
+    const unsubscribe = socket.on(ClientMessages.MapReady, (msg) => resolveReady(msg));
+    try {
+      const response = await gate.enterPublicMap({ mapConfigId, preferredInstanceId: 0n });
+      const mapReady = await mapReadyPromise;
+      return { enterMap: response.enterMap, mapReady };
+    } catch (error) {
+      if (rpcErrorCode(error) !== 10_073) throw error;
+    } finally {
+      clearTimeout(timer);
+      unsubscribe();
+    }
+    return await flow.enterMap(mapConfigId, BigInt(mapConfigId));
+  }
+
+  /**
+   * 消费服务端推送的 3D 无缝跨 Zone / 同区切位面热切通知：
+   * 1. 单调校验 handoffEpoch，重定位 ZoneEnvironment 世界原点（本地角色与镜头世界坐标零跳变）；
+   * 2. 重锚定 serverTick 水位并延续单调递增 navigationSequence；
+   * 3. 清理旧区远端实体与局部弹窗，保留自身状态/Buff/背包/任务；
+   * 4. 立即标记移动输入脏以无缝续跑，并携带 expectedMapInstanceId 确认新图初始快照。
+   */
+  ApplySeamlessZoneHandoff(handoff: G2C_SeamlessZoneHandoff): void {
+    if (
+      this.localUnitId === 0 ||
+      handoff.unitId !== this.localUnitId ||
+      handoff.handoffEpoch <= this.seamlessHandoffEpoch
+    ) {
+      return;
+    }
+    this.seamlessHandoffEpoch = handoff.handoffEpoch;
+    this.navigationContextEpoch += 1;
+    this.currentMapId = handoff.mapId;
+    this.currentMapInstanceId = handoff.mapInstanceId;
+    this.applyWorldZoneMetadata(
+      handoff.worldId,
+      handoff.mapId,
+      handoff.channelId,
+      handoff.zoneOriginX,
+      handoff.zoneOriginY,
+      handoff.zoneOriginZ,
+    );
+    this.authoritativeFoot.set(this.localToScene(handoff.x, handoff.y, handoff.z));
+    this.authoritativeYaw = handoff.yaw;
+
+    // 切入更年轻的动态分片时重置 serverTick 水位，防止 HP/战斗包被丢弃。
+    this.localNumericServerTicks.clear();
+    if (handoff.movementSequence > this.navigationSequence) {
+      this.navigationSequence = handoff.movementSequence;
+    }
+    if (this.acknowledgedSequence > this.navigationSequence) {
+      this.acknowledgedSequence = this.navigationSequence;
+    }
+
+    this.closeNpcDialog();
+    this.closeNpcShop();
+    this.closeLootPanel();
+    this.playerTradePanel?.Close();
+    this.selectedMonsterUnitId = 0;
+    this.selectedNpcUnitId = 0;
+    this.selectedPlayerUnitId = 0;
+    this.nearbyNpcUnitId = 0;
+    this.autoAttackEnabled = false;
+    this.autoAttackTargetUnitId = 0;
+    this.autoAttackPhase = 0;
+    this.skillCastPhase = 0;
+    this.skillCastChannelTickIndex = 0;
+    this.skillCastChannelTickCount = 0;
+    for (const remote of this.remotePlayers.values()) {
+      remote.visual?.Dispose();
+      remote.node.destroy();
+    }
+    this.remotePlayers.clear();
+    for (const effect of this.skillProjectileEffects) effect.node.destroy();
+    this.skillProjectileEffects.length = 0;
+    this.mindFlayBeam?.destroy();
+    this.mindFlayBeam = undefined;
+    this.interruptClickNavigation();
+    this.queryingPath = false;
+    this.targetMarker.active = false;
+    this.doorClosed = false;
+    this.dynamicDoor.active = false;
+    this.dungeonHudSignature = "";
+    this.updateDungeonButtons();
+    this.refreshSelectedTargetHud();
+
+    // 若玩家正按住 W/A/S/D 或摇杆，下一帧立即向新 MapHost 续发移动输入。
+    this.inputRequestInFlight = false;
+    this.markInputDirty(true);
+    void this.confirmSeamlessSnapshotReady3D(handoff.handoffEpoch, handoff.mapInstanceId);
+
+    const banner = this.formatZoneShardBanner();
+    this.setStatus(
+      `${this.currentAccount} / Unit ${this.localUnitId} / ${this.resolveMapDisplayName(handoff.mapId)}` +
+      `${banner ? ` (${banner})` : ""}\n` +
+      `无缝热切完成 -> Host ${handoff.mapService} | World(${this.authoritativeFoot.x.toFixed(1)}, ${this.authoritativeFoot.z.toFixed(1)})`,
+    );
+  }
+
+  private async confirmSeamlessSnapshotReady3D(
+    expectedEpoch: number,
+    expectedMapInstanceId: bigint,
+  ): Promise<void> {
+    const delaysMs = [0, 150, 300];
+    for (let attempt = 0; attempt < delaysMs.length; attempt += 1) {
+      if (delaysMs[attempt] > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delaysMs[attempt]));
+      }
+      const socket = this.gateSocket;
+      if (!socket || this.localUnitId === 0 || this.seamlessHandoffEpoch !== expectedEpoch) return;
+      try {
+        const ready = await new GateClient(socket).mapSnapshotReady({
+          unitId: this.localUnitId,
+          expectedMapInstanceId,
+        });
+        if (this.seamlessHandoffEpoch === expectedEpoch) {
+          this.ApplyDemoDoorState(this.hasDemoDoorOnMap(this.currentMapId) && ready.demoDoorClosed);
+        }
+        return;
+      } catch (error) {
+        if (attempt === delaysMs.length - 1 && this.seamlessHandoffEpoch === expectedEpoch && this.localUnitId !== 0) {
+          const reason = error instanceof Error ? error.message : String(error);
+          this.returnToLogin(`无缝热切视野确认超时：${reason}`, "地图同步失败");
+          return;
+        }
+      }
+    }
+  }
+
+  private applyWorldZoneMetadata(
+    worldId: number,
+    mapId: number,
+    channelId: number,
+    originX: number,
+    originY: number,
+    originZ: number,
+  ): void {
+    this.worldId = worldId;
+    this.currentChannelId = channelId;
+    this.zoneOriginX = originX;
+    this.zoneOriginY = originY;
+    this.zoneOriginZ = originZ;
+    if (this.zoneEnvironmentRoot) {
+      this.zoneEnvironmentRoot.setPosition(originX, originY, originZ);
+    }
+    if (this.zoneGroundMaterial) {
+      this.zoneGroundMaterial.setProperty(
+        "mainColor",
+        mapId === 101 ? new Color(54, 68, 96, 255) : new Color(52, 72, 68, 255),
+      );
+    }
+    if (this.seamlessSeamStrip) {
+      this.seamlessSeamStrip.active = worldId > 0;
+    }
+  }
+
+  private localToScene(x: number, y: number, z: number): Vec3 {
+    return new Vec3(this.zoneOriginX + x, this.zoneOriginY + y, this.zoneOriginZ + z);
+  }
+
+  private sceneToLocal(point: Readonly<Vec3>): Vec3 {
+    return new Vec3(point.x - this.zoneOriginX, point.y - this.zoneOriginY, point.z - this.zoneOriginZ);
+  }
+
+  private resolveMapDisplayName(mapId: number): string {
+    return GameConfigs.MapConfig.TryGet(mapId)?.name ?? (mapId === 101 ? "3D导航东侧邻区" : `地图 ${mapId}`);
+  }
+
+  private formatZoneShardBanner(): string {
+    const parts: string[] = [];
+    if (this.worldId > 0) parts.push(`World ${this.worldId}`);
+    if (this.currentMapId > 0) parts.push(`Zone ${this.currentMapId}`);
+    if (this.currentChannelId > 0) parts.push(`Shard #${this.currentChannelId}`);
+    return parts.join(" | ");
+  }
+
+  private hasDemoDoorOnMap(mapId: number): boolean {
+    return mapId === MAP_ID || mapId === 101;
   }
 
   /** 应用已提交的成长回执并立即刷新本人HUD；随后到达的Numeric增量保持同值。 / Applies a committed progression receipt immediately; later Numeric replication converges to the same values. */
@@ -4427,7 +4676,7 @@ export class GameBootstrap3D extends Component {
       if (movement.unitId === this.localUnitId) {
         if (movement.acknowledgedSequence < this.acknowledgedSequence) continue;
         this.acknowledgedSequence = movement.acknowledgedSequence;
-        this.authoritativeFoot.set(movement.x, movement.y, movement.z);
+        this.authoritativeFoot.set(this.localToScene(movement.x, movement.y, movement.z));
         this.authoritativeYaw = movement.yaw;
         if (!movement.moving && movement.acknowledgedSequence === this.navigationSequence) {
           this.path.length = 0;
@@ -4437,7 +4686,7 @@ export class GameBootstrap3D extends Component {
       }
       const remote = this.remotePlayers.get(movement.unitId);
       if (!remote) continue;
-      remote.targetFoot.set(movement.x, movement.y, movement.z);
+      remote.targetFoot.set(this.localToScene(movement.x, movement.y, movement.z));
       remote.yaw = movement.yaw;
     }
   }
@@ -5493,15 +5742,17 @@ export class GameBootstrap3D extends Component {
     const ray = new geometry.Ray();
     this.camera.screenPointToRay(screenX, screenY, ray);
     if (Math.abs(ray.d.y) < 0.0001) return;
-    const distance = -ray.o.y / ray.d.y;
+    const groundY = this.zoneOriginY;
+    const distance = (groundY - ray.o.y) / ray.d.y;
     if (distance <= 0) return;
-    const target = new Vec3(
+    const sceneTarget = new Vec3(
       ray.o.x + ray.d.x * distance,
-      0,
+      groundY,
       ray.o.z + ray.d.z * distance,
     );
-    if (Math.abs(target.x) > 24 || Math.abs(target.z) > 24) return;
-    void this.queryPath(target);
+    const localTarget = this.sceneToLocal(sceneTarget);
+    if (Math.abs(localTarget.x) > 24 || Math.abs(localTarget.z) > 24) return;
+    void this.queryPath(sceneTarget);
   }
 
   private onMouseDown(event: EventMouse): void {
@@ -5748,6 +5999,7 @@ export class GameBootstrap3D extends Component {
   private async submitDirectionalInput(forward: number, strafe: number): Promise<void> {
     const mapClient = this.mapClient;
     if (!mapClient) return;
+    const epochAtStart = this.navigationContextEpoch;
     this.inputRequestInFlight = true;
     this.inputDirty = false;
     this.inputRefreshElapsed = 0;
@@ -5764,17 +6016,20 @@ export class GameBootstrap3D extends Component {
         positionY: 0,
         positionZ: 0,
       });
-      if (response.acknowledgedSequence !== sequence) return;
+      if (this.navigationContextEpoch !== epochAtStart || response.acknowledgedSequence !== sequence) return;
       this.acknowledgedSequence = response.acknowledgedSequence;
-      this.path = response.points.map((point) => new Vec3(point.x, point.y, point.z));
+      this.path = response.points.map((point) => this.localToScene(point.x, point.y, point.z));
       this.pathIndex = this.path.length > 1 ? 1 : 0;
       if (response.points.length !== 0) {
         throw new Error("方向输入不应返回路径；连续移动由Rust固定Tick推进");
       }
     } catch (error) {
+      if (this.navigationContextEpoch !== epochAtStart) return;
       this.setStatus(`方向移动失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      this.inputRequestInFlight = false;
+      if (this.navigationContextEpoch === epochAtStart) {
+        this.inputRequestInFlight = false;
+      }
     }
   }
 
@@ -5797,29 +6052,34 @@ export class GameBootstrap3D extends Component {
   private async queryPath(target: Vec3): Promise<void> {
     const mapClient = this.mapClient;
     if (!mapClient) return;
+    const epochAtStart = this.navigationContextEpoch;
     this.queryingPath = true;
     this.targetMarker.active = true;
-    this.targetMarker.setPosition(target.x, 0.05, target.z);
+    this.targetMarker.setPosition(target.x, this.zoneOriginY + 0.05, target.z);
+    const localTarget = this.sceneToLocal(target);
+    const requestSequence = ++this.navigationSequence;
     try {
-      this.navigationSequence += 1;
       const response = await mapClient.navigateTo({
-        targetX: target.x,
-        targetY: target.y,
-        targetZ: target.z,
-        sequence: this.navigationSequence,
+        targetX: localTarget.x,
+        targetY: localTarget.y,
+        targetZ: localTarget.z,
+        sequence: requestSequence,
       });
-      if (response.acknowledgedSequence !== this.navigationSequence) return;
+      if (this.navigationContextEpoch !== epochAtStart || response.acknowledgedSequence !== requestSequence) return;
       this.acknowledgedSequence = response.acknowledgedSequence;
-      this.path = response.points.map((point) => new Vec3(point.x, point.y, point.z));
+      this.path = response.points.map((point) => this.localToScene(point.x, point.y, point.z));
       this.pathIndex = this.path.length > 1 ? 1 : 0;
       this.drawPath(this.path);
       this.setStatus(`服务端接受序号 ${response.acknowledgedSequence}，返回 ${this.path.length} 个路径拐点`);
     } catch (error) {
+      if (this.navigationContextEpoch !== epochAtStart) return;
       this.path.length = 0;
       this.drawPath([]);
       this.setStatus(`寻路失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      this.queryingPath = false;
+      if (this.navigationContextEpoch === epochAtStart) {
+        this.queryingPath = false;
+      }
     }
   }
 
@@ -5893,11 +6153,13 @@ export class GameBootstrap3D extends Component {
 
   /** 仅约束Demo已确认关闭的门；它改善预测表现，但不能代替服务端TileCache。 / Constrains only the confirmed demo door to improve presentation without replacing server TileCache authority. */
   private constrainPredictionToDemoDoor(previous: Vec3, next: Vec3): void {
-    if (!this.doorClosed) return;
-    const minX = DEMO_DOOR_CENTER_X - DEMO_DOOR_HALF_WIDTH - PLAYER_VISUAL_HALF_WIDTH;
-    const maxX = DEMO_DOOR_CENTER_X + DEMO_DOOR_HALF_WIDTH + PLAYER_VISUAL_HALF_WIDTH;
-    const minZ = DEMO_DOOR_CENTER_Z - DEMO_DOOR_HALF_DEPTH - PLAYER_VISUAL_HALF_WIDTH;
-    const maxZ = DEMO_DOOR_CENTER_Z + DEMO_DOOR_HALF_DEPTH + PLAYER_VISUAL_HALF_WIDTH;
+    if (!this.doorClosed || !this.hasDemoDoorOnMap(this.currentMapId)) return;
+    const doorCenterX = this.zoneOriginX + DEMO_DOOR_CENTER_X;
+    const doorCenterZ = this.zoneOriginZ + DEMO_DOOR_CENTER_Z;
+    const minX = doorCenterX - DEMO_DOOR_HALF_WIDTH - PLAYER_VISUAL_HALF_WIDTH;
+    const maxX = doorCenterX + DEMO_DOOR_HALF_WIDTH + PLAYER_VISUAL_HALF_WIDTH;
+    const minZ = doorCenterZ - DEMO_DOOR_HALF_DEPTH - PLAYER_VISUAL_HALF_WIDTH;
+    const maxZ = doorCenterZ + DEMO_DOOR_HALF_DEPTH + PLAYER_VISUAL_HALF_WIDTH;
     if (next.x < minX || next.x > maxX || next.z < minZ || next.z > maxZ) return;
 
     if (previous.x <= minX) next.x = minX - COLLISION_EPSILON;
@@ -5966,19 +6228,20 @@ export class GameBootstrap3D extends Component {
   private UpsertRemotePlayer(entity: MapEntitySnapshot): void {
     this.ApplyLocalSnapshotNumerics(entity);
     if (entity.unitId === this.localUnitId) return;
+    const sceneFoot = this.localToScene(entity.x, entity.y, entity.z);
     let remote = this.remotePlayers.get(entity.unitId);
     if (!remote) {
       const node = entity.entityType === ENTITY_TYPE_PLAYER
-        ? createPlayerEntityRoot(`RemotePlayer_${entity.unitId}`, entity.x, entity.y + PLAYER_HALF_HEIGHT, entity.z)
+        ? createPlayerEntityRoot(`RemotePlayer_${entity.unitId}`, sceneFoot.x, sceneFoot.y + PLAYER_HALF_HEIGHT, sceneFoot.z)
         : createBox(
           `RemotePlayer_${entity.unitId}`,
           0.8,
           1.8,
           0.8,
           this.entityColor(entity),
-          entity.x,
-          entity.y + PLAYER_HALF_HEIGHT,
-          entity.z,
+          sceneFoot.x,
+          sceneFoot.y + PLAYER_HALF_HEIGHT,
+          sceneFoot.z,
         );
       let visual: PlayerCharacterVisual3D | undefined;
       if (entity.entityType === ENTITY_TYPE_PLAYER) {
@@ -6000,7 +6263,7 @@ export class GameBootstrap3D extends Component {
             entity.entityType === ENTITY_TYPE_MONSTER,
           )
           : undefined,
-        targetFoot: new Vec3(entity.x, entity.y, entity.z),
+        targetFoot: sceneFoot,
         entityType: entity.entityType,
         configId: entity.configId,
         displayName: entityDisplayName(entity),
@@ -6015,7 +6278,7 @@ export class GameBootstrap3D extends Component {
       if (remote.overheadHud) node.addChild(remote.overheadHud.root);
       this.remotePlayers.set(entity.unitId, remote);
     } else {
-      remote.targetFoot.set(entity.x, entity.y, entity.z);
+      remote.targetFoot.set(sceneFoot);
       remote.yaw = entity.yaw;
       remote.alive = entity.alive;
       remote.displayName = entityDisplayName(entity);
@@ -6243,6 +6506,9 @@ export class GameBootstrap3D extends Component {
 
   /** 用轻量方块标记拐点；切换路径时整体销毁，不保存不可追踪的资源句柄。 / Marks path corners with lightweight boxes and destroys the previous set as a group. */
   private drawPath(points: readonly Vec3[]): void {
+    for (const child of Array.from(this.pathRoot.children)) {
+      child.destroy();
+    }
     this.pathRoot.removeAllChildren();
     for (let index = 0; index < points.length; index += 1) {
       const point = points[index];

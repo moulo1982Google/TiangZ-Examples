@@ -43,6 +43,8 @@ import {
   G2C_ProgressionChangedCodec,
   G2C_QuestProgress,
   G2C_QuestProgressCodec,
+  G2C_SeamlessZoneHandoff,
+  G2C_SeamlessZoneHandoffCodec,
   G2C_SessionReplaced,
   G2C_SessionReplacedCodec,
   G2C_SkillCastState,
@@ -57,10 +59,14 @@ import {
   M2G_KickPlayersCodec,
   M2G_MapReady,
   M2G_MapReadyCodec,
+  M2G_RequestSeamlessHandoff,
+  M2G_RequestSeamlessHandoffCodec,
   S2G_ClientBroadcast,
   S2G_ClientBroadcastBatch,
   S2G_ClientBroadcastBatchCodec,
   S2G_ClientBroadcastCodec,
+  S2MM_RecordZoneCrossing,
+  S2MM_RecordZoneCrossingCodec,
 } from "./messages";
 import { MsgCode } from "./msgcodes";
 
@@ -84,6 +90,19 @@ export const GateMessages = {
     name: "Gate.ClientBroadcastBatch",
     msgcode: MsgCode.S2G_ClientBroadcastBatch,
     codec: S2G_ClientBroadcastBatchCodec,
+  }),
+  RequestSeamlessHandoff: defineMessage<M2G_RequestSeamlessHandoff>({
+    name: "Gate.RequestSeamlessHandoff",
+    msgcode: MsgCode.M2G_RequestSeamlessHandoff,
+    codec: M2G_RequestSeamlessHandoffCodec,
+  }),
+};
+
+export const PublicMapMessages = {
+  RecordZoneCrossing: defineMessage<S2MM_RecordZoneCrossing>({
+    name: "PublicMap.RecordZoneCrossing",
+    msgcode: MsgCode.S2MM_RecordZoneCrossing,
+    codec: S2MM_RecordZoneCrossingCodec,
   }),
 };
 
@@ -213,6 +232,11 @@ export const ClientMessages = {
     msgcode: MsgCode.G2C_UnitPresentation,
     codec: G2C_UnitPresentationCodec,
   }),
+  SeamlessZoneHandoff: defineMessage<G2C_SeamlessZoneHandoff>({
+    name: "Client.SeamlessZoneHandoff",
+    msgcode: MsgCode.G2C_SeamlessZoneHandoff,
+    codec: G2C_SeamlessZoneHandoffCodec,
+  }),
 };
 
 export const MapMessages = {
@@ -231,6 +255,8 @@ export const AllMessageDescriptors = [
   GateMessages.ClientBroadcast,
   GateMessages.KickPlayers,
   GateMessages.ClientBroadcastBatch,
+  GateMessages.RequestSeamlessHandoff,
+  PublicMapMessages.RecordZoneCrossing,
   ClientMessages.MapReady,
   ClientMessages.SessionReplaced,
   MapMessages.Move,
@@ -257,4 +283,5 @@ export const AllMessageDescriptors = [
   ClientMessages.SkillImpact,
   ClientMessages.CombatResult,
   ClientMessages.UnitPresentation,
+  ClientMessages.SeamlessZoneHandoff,
 ] as const;

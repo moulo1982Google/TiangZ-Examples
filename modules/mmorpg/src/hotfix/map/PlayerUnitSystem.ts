@@ -255,6 +255,9 @@ export class PlayerUnitSystem extends PlayerUnit {
    * cone, then starts every accepted swing from zero.
    */
   ToggleAutoAttack(targetUnitId: number, enabled: boolean): M2C_ToggleAutoAttack {
+    if (enabled) {
+      this.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(this);
+    }
     const monsterComponent = this.DomainScene().GetComponent(MonsterComponent);
     if (enabled) {
       const target = this.DomainScene().GetComponent(UnitComponent).Get(targetUnitId);

@@ -83,6 +83,7 @@ export class LoginFlow {
     mapId: number,
     onProgress: LoginProgress = () => {},
     characterId?: bigint,
+    options?: { readonly supportsSeamlessHandoff?: boolean },
   ): Promise<EnterGameResult> {
     this.close();
 
@@ -127,6 +128,7 @@ export class LoginFlow {
         account: login.account,
         token: login.token,
         characterId: login.selectedCharacterId,
+        supportsSeamlessHandoff: options?.supportsSeamlessHandoff ?? false,
       });
       this.gateSocket = gateSocket;
       this.gateClient = gate;
@@ -163,6 +165,12 @@ export class LoginFlow {
       socket.waitForMessage(ClientMessages.MapReady),
     ]);
     return { enterMap, mapReady };
+  }
+
+  /** 非战斗态原地无感切换至队长所在同区域分片。 / Seamlessly switches in-place to the party leader's shard in the same zone. */
+  async syncPartyShard(partyNamespace = "org.tiangz.mmorpg") {
+    const { gate } = this.requireGate();
+    return gate.syncPartyShard({ partyNamespace });
   }
 
   /** 注册账号并创建同名初始角色；注册不会建立Gate连接，成功后仍需调用enterGame。 / Registers an account and same-name starter character without opening Gate. */

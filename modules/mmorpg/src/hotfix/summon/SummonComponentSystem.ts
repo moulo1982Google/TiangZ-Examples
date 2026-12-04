@@ -48,7 +48,7 @@ export class SummonComponentSystem extends SummonComponent {
       throw error;
     }
 
-    const changes = [...this.aoi.Attach(summon, 0, false, true)];
+    const changes = request.deferAoiAttach ? [] : [...this.aoi.Attach(summon, 0, false, true)];
     const key = ownerSlotKey(owner.UnitId, request.ownershipSlot);
     const existingId = this.summonUnitIdByOwnerSlot.get(key);
     if (existingId !== undefined) {
@@ -70,7 +70,7 @@ export class SummonComponentSystem extends SummonComponent {
       autoCastAbilityIds,
     });
     this.summonUnitIdByOwnerSlot.set(key, unitId);
-    this.PublishVisibilityChanges(changes, "summon-create");
+    if (changes.length > 0) this.PublishVisibilityChanges(changes, "summon-create");
     this.DomainScene().logger.info("owned summon created", {
       summonUnitId: unitId,
       summonDefinitionId: definition.id,
@@ -100,6 +100,7 @@ export class SummonComponentSystem extends SummonComponent {
   RestoreOwnedState(
     owner: PlayerUnit,
     states: readonly OwnedSummonTransferState[],
+    deferAoiAttach: boolean = false,
   ): readonly SummonedUnit[] {
     this.RequireMapUnit(owner);
     const seenSlots = new Set<number>();
@@ -135,6 +136,7 @@ export class SummonComponentSystem extends SummonComponent {
           definition: state.definition,
           reaction: state.reaction,
           autoCastAbilityIds: state.autoCastAbilityIds,
+          deferAoiAttach,
         }));
       }
     } catch (error) {
@@ -142,10 +144,23 @@ export class SummonComponentSystem extends SummonComponent {
       // If restoration fails midway, remove every Unit created by this batch so
       // a throwing Prepare cannot leave a partially restored summon set.
       const changes = restored.flatMap((summon) => this.RemoveSummon(summon));
-      this.PublishVisibilityChanges(changes, "summon-restore-rollback");
+      if (changes.length > 0) this.PublishVisibilityChanges(changes, "summon-restore-rollback");
       throw error;
     }
     return restored;
+  }
+
+  /** 在 2PC Commit 后把 Prepare 阶段延迟挂载的召唤物正式发布到目标图 AOI。 / Publishes deferred transfer summons to AOI after 2PC Commit succeeds. */
+  ActivatePreparedOwnedUnits(owner: PlayerUnit): readonly import("#tiangz/module").AoiVisibilityDelta[] {
+    this.RequireMapUnit(owner);
+    const changes: import("#tiangz/module").AoiVisibilityDelta[] = [];
+    for (const state of this.runtime.values()) {
+      if (state.ownerUnitId !== owner.UnitId) continue;
+      if (!this.aoi.IsAttached(state.summon)) {
+        changes.push(...this.aoi.Attach(state.summon, 0, false, true));
+      }
+    }
+    return changes;
   }
 
   DismissOwnedUnit(owner: SummonOwnerUnit, ownershipSlot: number): boolean {
@@ -191,6 +206,7 @@ export class SummonComponentSystem extends SummonComponent {
     abilityId: number = 0,
   ): boolean {
     this.RequireMapUnit(owner);
+    this.map?.RequireClientViewSynchronized?.(owner);
     const state = this.runtime.get(summonUnitId);
     if (!state || state.ownerUnitId !== owner.UnitId) return false;
     switch (command) {

@@ -98,6 +98,11 @@ import {
   IncludesNewObserverSnapshot,
   ParseEntrySyncMode,
 } from "../map/EntrySyncMode";
+import { CombatStateComponent } from "../combat/CombatStateComponent";
+import { NativeUnitRef } from "../generated/native/NativeUnitRef";
+import { RecentEngagementComponent } from "../world/RecentEngagementComponent";
+import { WorldTopologyRegistry, type ZoneContentClearancePoint } from "../world/WorldZoneTopology";
+import { SpatialMode } from "../generated/facade";
 import {
   MapHostEndpointFromScene,
   SceneConfigFromMapInstance,
@@ -108,7 +113,7 @@ const monotonicNow = (): number => globalThis.performance?.now() ?? Date.now();
 // 玩家跨MapHost快照的生成端与校验端必须引用同一版本，新增可传送Component时只修改这里。
 // The producer and validator of player transfer snapshots must share one version;
 // bump only this constant when a transferable Component changes the wire shape.
-const PLAYER_TRANSFER_SCHEMA_VERSION = 11;
+const PLAYER_TRANSFER_SCHEMA_VERSION = 12;
 
 export class MapHostComponent extends Component<[repository: PlayerRepository, deployment?: MapHostDeployment]> {
   private deployment!: MapHostDeployment;
@@ -311,6 +316,7 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
               })) {
                 throw new Error(`player Gate mismatch: ${request.account}`);
               }
+              this.mapOf(reconnectingPlayer)?.ClearClientViewUnsynchronized?.(reconnectingPlayer);
               return reconnectingPlayer.SecondEnterMap();
             },
           );
@@ -490,6 +496,8 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       starterDungeonCooldownEndAtMs: player.GetComponent(ProgressionComponent).StarterDungeonCooldownEndAtMs,
       mapInstanceId: located.location.mapInstanceId,
       locationRevision: located.location.revision,
+      channelId: playerMap.ChannelId,
+      serverTick: playerMap.ServerTick,
     };
   }
 
@@ -505,8 +513,18 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
     if (!player || player.UnitId !== request.unitId || player.Account !== request.account) {
       throw new RpcError(GameErrCode.MapNotFound, `initial snapshot player not found: ${request.account}`);
     }
+    if (
+      request.expectedMapInstanceId !== undefined &&
+      request.expectedMapInstanceId > 0n &&
+      player.MapInstanceId !== request.expectedMapInstanceId
+    ) {
+      throw new RpcError(
+        GameErrCode.MapNotFound,
+        `initial snapshot map instance mismatch: ${player.MapInstanceId} != ${request.expectedMapInstanceId}`,
+      );
+    }
     const map = this.mapOf(player);
-    await map.PublishInitialSnapshot(player);
+    await map.PublishInitialSnapshot(player, { seamless: Boolean(request.seamless) });
     return {
       rpcId: request.rpcId,
       error: 0,
@@ -552,6 +570,9 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         request.expectedLocationRevision,
       );
     }
+    if (request.seamless) {
+      this.ValidateSourceForSeamlessTransfer(source, request, resolved.instance);
+    }
     const operationId = `${this.owner.self.name}:${source.UnitId}:${source.InstanceId}:${this.nextTransferSequence++}`;
     await this.location.Lock({
       unitId: source.UnitId,
@@ -560,6 +581,9 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       operationId,
       state: "moving",
     });
+    if (request.seamless) {
+      this.FinalizeSourceEffectsForSeamlessTransfer(source);
+    }
 
     if (resolved.instance.mapHostName === this.owner.self.name) {
       return await this.TransferLocal(source, request, resolved.instance, operationId);
@@ -643,27 +667,49 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
     let directoryReplaced = false;
     let locationCommitted = false;
     try {
+      const seamless = Boolean(request.seamless);
       const summonTransfer = sourceMap.CaptureOwnedSummons(source);
+      const seamlessTarget = seamless
+        ? this.ComputeSeamlessTarget(source, sourceMap, targetInstance.mapConfigId)
+        : undefined;
+      const movementContinuation = seamless
+        ? sourceMap.CaptureMovementContinuation(
+          source,
+          seamlessTarget!.deltaCellX,
+          seamlessTarget!.deltaCellZ,
+        )
+        : undefined;
+      const engagement = source.GetComponent(RecentEngagementComponent).CaptureTransfer();
       target = targetMap.PrepareTransferredPlayer(
         source.UnitId,
         {
           account: source.Account,
           characterId: source.CharacterId,
+          displayName: source.DisplayName,
           playerConfigId: source.PlayerConfigId,
           token: "map-transfer",
           gateName: request.gateName,
           gateEpoch: source.GetComponent(UnitGateComponent).gateEpoch,
           mapInstanceId: targetInstance.mapInstanceId,
-          hasInitialSpawnOverride: false,
-          initialSpawnX: 0,
-          initialSpawnY: 0,
-          initialSpawnZ: 0,
-          initialSpawnYaw: 0,
-          entrySyncMode: EntrySyncMode.Full,
+          hasInitialSpawnOverride: seamlessTarget !== undefined,
+          initialSpawnX: seamlessTarget?.x ?? 0,
+          initialSpawnY: seamlessTarget?.y ?? 0,
+          initialSpawnZ: seamlessTarget?.z ?? 0,
+          initialSpawnYaw: seamlessTarget?.yaw ?? 0,
+          entrySyncMode: seamless ? EntrySyncMode.SeamlessStaged : EntrySyncMode.Full,
         },
         source.CaptureTransfer(),
       );
-      targetMap.RestoreOwnedSummons(target, summonTransfer);
+      if (engagement.targetCharacterId > 0n) {
+        target.GetComponent(RecentEngagementComponent).RestoreTransfer(engagement);
+      }
+      if (movementContinuation) {
+        targetMap.ApplyMovementContinuation(target, movementContinuation);
+      }
+      if (seamless) {
+        targetMap.MarkClientViewUnsynchronized(target);
+      }
+      targetMap.RestoreOwnedSummons(target, summonTransfer, true);
       if (!this.players.Replace(source, target)) {
         throw new Error(`player changed during map transfer: ${source.Account}`);
       }
@@ -681,10 +727,13 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         ownerGeneration: this.ownerGeneration,
       });
       locationCommitted = true;
-      const snapshot = target.Snapshot();
+      if (seamless) sourceMap.RetireTransferredSourceObserver(source);
       let entryEntities: readonly MapEntitySnapshot[] | undefined;
       try {
-        entryEntities = await targetMap.PlayerEntered(target);
+        entryEntities = await targetMap.PlayerEntered(
+          target,
+          seamless ? EntrySyncMode.SeamlessStaged : EntrySyncMode.Full,
+        );
       } catch (error) {
         // Location提交后目标Actor已经权威，AOI通知失败只能记录并由后续全量同步修复。
         // Once Location commits, the target Actor is authoritative; an AOI
@@ -702,6 +751,12 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         targetMap,
         committed.location.revision,
         entryEntities,
+        seamless ? {
+          deltaCellX: seamlessTarget!.deltaCellX,
+          deltaCellZ: seamlessTarget!.deltaCellZ,
+          movementSequence: movementContinuation!.movementSequence,
+          seamless: true,
+        } : undefined,
       );
     } catch (error) {
       if (!locationCommitted) {
@@ -723,10 +778,23 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
     const targetScene = SceneConfigFromMapInstance(targetInstance);
     let targetCommitted = false;
     try {
+      const seamless = Boolean(request.seamless);
+      const seamlessTarget = seamless
+        ? this.ComputeSeamlessTarget(source, sourceMap, targetInstance.mapConfigId)
+        : undefined;
       const transfer = this.CreateTransferSnapshot(
         source,
         targetInstance,
         operationId,
+        seamless ? {
+          targetX: seamlessTarget!.x,
+          targetY: seamlessTarget!.y,
+          targetZ: seamlessTarget!.z,
+          targetYaw: seamlessTarget!.yaw,
+          deltaCellX: seamlessTarget!.deltaCellX,
+          deltaCellZ: seamlessTarget!.deltaCellZ,
+          seamless: true,
+        } : undefined,
       );
       await this.owner.scenes.call(
         targetScene,
@@ -740,6 +808,7 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
       );
       targetCommitted = true;
+      if (seamless) sourceMap.RetireTransferredSourceObserver(source);
       const committed = await this.location.Commit({
         unitId: source.UnitId,
         operationId,
@@ -768,6 +837,13 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         x: target.x,
         y: target.y,
         z: target.z,
+        yaw: target.yaw ?? seamlessTarget?.yaw ?? source.Snapshot().yaw,
+        serverTick: target.serverTick ?? 0,
+        movementSequence: target.movementSequence ?? transfer.movementContinuation?.movementSequence ?? 0,
+        deltaCellX: seamlessTarget?.deltaCellX ?? 0,
+        deltaCellZ: seamlessTarget?.deltaCellZ ?? 0,
+        channelId: target.channelId ?? 0,
+        seamless,
         entities: target.entities,
         fixedUpdateMs: target.fixedUpdateMs,
         items: target.items,
@@ -810,6 +886,12 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
     map: MapComponent,
     revision: bigint,
     entryEntities?: readonly MapEntitySnapshot[],
+    seamlessMeta?: {
+      readonly deltaCellX: number;
+      readonly deltaCellZ: number;
+      readonly movementSequence: number;
+      readonly seamless: boolean;
+    },
   ): M2G_TransferPlayer {
     const snapshot = player.Snapshot();
     return {
@@ -827,6 +909,13 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       x: snapshot.x,
       y: snapshot.y,
       z: snapshot.z,
+      yaw: snapshot.yaw,
+      serverTick: map.ServerTick,
+      movementSequence: seamlessMeta?.movementSequence ?? 0,
+      deltaCellX: seamlessMeta?.deltaCellX ?? 0,
+      deltaCellZ: seamlessMeta?.deltaCellZ ?? 0,
+      channelId: map.ChannelId,
+      seamless: seamlessMeta?.seamless ?? false,
       entities: entryEntities ?? map.EntitySnapshots(player),
       fixedUpdateMs: Game.Instance.FixedUpdateMs,
       items: player.GetComponent(ItemComponent).Snapshot(),
@@ -838,6 +927,99 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       numerics: snapshot.numerics,
       starterDungeonCooldownEndAtMs: player.GetComponent(ProgressionComponent).StarterDungeonCooldownEndAtMs,
       mapHost: this.EndpointSnapshot(),
+    };
+  }
+
+  /** 无缝迁移前置校验（不修改源图交易或读条状态，失败零副作用）。 / Read-only pre-lock validation for seamless transfer without mutating source trade or cast state. */
+  private ValidateSourceForSeamlessTransfer(
+    source: PlayerUnit,
+    request: G2M_TransferPlayer,
+    targetInstance: MapInstanceSnapshot,
+  ): void {
+    const sourceMap = this.mapOf(source);
+    if (source.GetComponent(PlayerPersistenceComponent).HasPendingOrUncertainWork()) {
+      throw new RpcError(
+        GameErrCode.SeamlessHandoffDeferredBusy,
+        "player persistence work is in flight; deferring seamless handoff",
+      );
+    }
+    if (request.inPlaceShardSwitch && source.GetComponent(CombatStateComponent).IsInCombat()) {
+      throw new RpcError(
+        GameErrCode.SeamlessHandoffInCombat,
+        "cannot perform in-place shard switch while in combat",
+      );
+    }
+    const tradeSnapshot = sourceMap.DomainScene().TryGetComponent(PlayerTradeComponent)?.GetSnapshot(source);
+    if (tradeSnapshot && tradeSnapshot.phase === 3) {
+      throw new RpcError(
+        GameErrCode.SeamlessHandoffDeferredBusy,
+        "committing trade defers seamless handoff",
+      );
+    }
+    if (!request.inPlaceShardSwitch && targetInstance.mapConfigId !== sourceMap.MapId) {
+      const topology = WorldTopologyRegistry.Get();
+      if (topology && topology.HasZone(sourceMap.MapId)) {
+        const snap = source.Snapshot();
+        const worldPos = topology.LocalToWorld(sourceMap.MapId, snap.x, snap.y, snap.z);
+        const owner = topology.FindOwningZone(
+          topology.RequireZone(sourceMap.MapId).worldId,
+          worldPos.x,
+          worldPos.z,
+        );
+        if (!owner || owner.mapConfigId !== targetInstance.mapConfigId) {
+          throw new RpcError(
+            GameErrCode.SeamlessHandoffAbortedByMovement,
+            "player returned inside source zone before handoff freeze",
+          );
+        }
+      }
+    }
+  }
+
+  /** 在 Location.Lock 成功后执行源图非 Committing 交易取消与读条打断，缩小副作用窗口。 / Cancels non-committing trade and active skill cast only after Location.Lock succeeds. */
+  private FinalizeSourceEffectsForSeamlessTransfer(source: PlayerUnit): void {
+    const sourceMap = this.mapOf(source);
+    sourceMap.DomainScene().TryGetComponent(PlayerTradeComponent)?.PrepareSeamlessLeave(source);
+    const castState = source.GetComponent(SkillComponent).Interrupt("seamless-handoff");
+    if (castState) {
+      void sourceMap.PublishSkillCastState(source, castState).catch(() => undefined);
+    }
+  }
+
+  private ComputeSeamlessTarget(
+    source: PlayerUnit,
+    sourceMap: MapComponent,
+    targetMapConfigId: number,
+  ): {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly yaw: number;
+    readonly deltaCellX: number;
+    readonly deltaCellZ: number;
+  } {
+    const snap = source.Snapshot();
+    if (sourceMap.MapId === targetMapConfigId) {
+      return { x: snap.x, y: snap.y, z: snap.z, yaw: snap.yaw, deltaCellX: 0, deltaCellZ: 0 };
+    }
+    const topology = WorldTopologyRegistry.Get();
+    if (!topology || !topology.HasZone(sourceMap.MapId) || !topology.HasZone(targetMapConfigId)) {
+      throw new RpcError(
+        GameErrCode.MapNotFound,
+        `seamless topology missing for ${sourceMap.MapId} -> ${targetMapConfigId}`,
+      );
+    }
+    const local = topology.ZoneToZoneLocal(sourceMap.MapId, targetMapConfigId, snap.x, snap.y, snap.z);
+    const delta = sourceMap.SpatialProfile.spatialMode === SpatialMode.Grid2D
+      ? topology.GridDeltaCells(sourceMap.MapId, targetMapConfigId, sourceMap.SpatialProfile.cellSizeMeters)
+      : { deltaCellX: 0, deltaCellZ: 0 };
+    return {
+      x: local.x,
+      y: local.y,
+      z: local.z,
+      yaw: snap.yaw,
+      deltaCellX: delta.deltaCellX,
+      deltaCellZ: delta.deltaCellZ,
     };
   }
 
@@ -898,6 +1080,7 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         return {
           map,
           player: map.PrepareRemoteTransferredPlayer(snapshot),
+          seamless: Boolean(snapshot.seamless),
         };
       },
       ({ map, player }) => map.DiscardPreparedPlayer(player),
@@ -926,9 +1109,13 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       },
     );
     let entryEntities: readonly MapEntitySnapshot[] | undefined;
+    const isSeamless = Boolean(committed.target.seamless);
     if (committed.newlyCommitted) {
       try {
-        entryEntities = await committed.target.map.PlayerEntered(committed.target.player);
+        entryEntities = await committed.target.map.PlayerEntered(
+          committed.target.player,
+          isSeamless ? EntrySyncMode.SeamlessStaged : EntrySyncMode.Full,
+        );
       } catch (error) {
         this.owner.logger.error("failed to broadcast incoming transferred player", {
           transferId: request.transferId,
@@ -938,6 +1125,7 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         });
       }
     }
+    const native = committed.target.player.GetComponent(NativeUnitRef);
     return {
       rpcId: request.rpcId,
       error: 0,
@@ -951,6 +1139,10 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       x: committed.result.x,
       y: committed.result.y,
       z: committed.result.z,
+      yaw: committed.result.yaw,
+      serverTick: committed.target.map.ServerTick,
+      movementSequence: native.sequence,
+      channelId: committed.target.map.ChannelId,
       entities: entryEntities ?? committed.target.map.EntitySnapshots(committed.target.player),
       fixedUpdateMs: Game.Instance.FixedUpdateMs,
       items: committed.target.player.GetComponent(ItemComponent).Snapshot(),
@@ -981,9 +1173,21 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
     player: PlayerUnit,
     targetInstance: MapInstanceSnapshot,
     transferId: string,
+    seamless?: {
+      readonly targetX: number;
+      readonly targetY: number;
+      readonly targetZ: number;
+      readonly targetYaw: number;
+      readonly deltaCellX: number;
+      readonly deltaCellZ: number;
+      readonly seamless: boolean;
+    },
   ): PlayerTransferSnapshot {
     const snapshot = player.Snapshot();
-    const revisions = player.GetComponent(PlayerPersistenceComponent).Revisions;
+    const persistence = player.GetComponent(PlayerPersistenceComponent);
+    const revisions = persistence.Revisions;
+    const engagement = player.GetComponent(RecentEngagementComponent).CaptureTransfer();
+    const sourceMap = this.mapOf(player);
     return {
       schemaVersion: PLAYER_TRANSFER_SCHEMA_VERSION,
       transferId,
@@ -992,7 +1196,7 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       characterId: snapshot.characterId,
       playerConfigId: player.PlayerConfigId,
       displayName: player.DisplayName,
-      moduleStates: [...player.GetComponent(PlayerPersistenceComponent).CapturePersistenceExtensions()],
+      moduleStates: [...persistence.CapturePersistenceExtensions()],
       sourceMapId: snapshot.mapId,
       targetMapId: targetInstance.mapConfigId,
       gateName: snapshot.gateName,
@@ -1010,8 +1214,8 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       gold: snapshot.gold,
       targetMapInstanceId: targetInstance.mapInstanceId,
       persistenceRevision: 0n,
-       inventoryRevision: revisions.inventory,
-       progressionRevision: revisions.progression,
+      inventoryRevision: revisions.inventory,
+      progressionRevision: revisions.progression,
       questRevision: revisions.quest,
       runtimeRevision: revisions.runtime,
       walletRevision: revisions.wallet,
@@ -1019,9 +1223,21 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
         cooldownEndAtMs: player.GetComponent(ProgressionComponent).StarterDungeonCooldownEndAtMs,
         operationId: player.GetComponent(ProgressionComponent).CaptureTransfer().starterDungeonOperationId,
       },
-      ownedSummons: this.mapOf(player)
+      ownedSummons: sourceMap
         .CaptureOwnedSummons(player)
         .map(toProtocolOwnedSummonTransfer),
+      hasTargetPositionOverride: seamless !== undefined,
+      targetX: seamless?.targetX,
+      targetY: seamless?.targetY,
+      targetZ: seamless?.targetZ,
+      targetYaw: seamless?.targetYaw,
+      movementContinuation: seamless
+        ? sourceMap.CaptureMovementContinuation(player, seamless.deltaCellX, seamless.deltaCellZ)
+        : undefined,
+      periodicSaveRemainingMs: persistence.PeriodicSaveRemainingMs(),
+      engagementTargetCharacterId: engagement.targetCharacterId > 0n ? engagement.targetCharacterId : undefined,
+      engagementExpiresAtMs: engagement.targetCharacterId > 0n ? BigInt(engagement.expiresAtMs) : undefined,
+      seamless: seamless?.seamless ?? false,
     };
   }
 
@@ -1252,9 +1468,31 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
   }
 
   /** 为已鉴权角色原子预留席位；不会在失败时超售。 / Atomically reserves an authenticated character seat without overselling. */
-  ReservePublicMap(instanceId: bigint, characterId: bigint): number {
+  ReservePublicMap(
+    instanceId: bigint,
+    characterId: bigint,
+    reservationId = "",
+    maxOccupancy?: number,
+  ): number {
     if (!this.maps.has(instanceId) || this.disposingMaps.has(instanceId)) return 0;
-    return this.admission.Reserve(instanceId, characterId, this.Occupants());
+    return this.admission.Reserve(
+      instanceId,
+      characterId,
+      this.Occupants(),
+      Date.now(),
+      reservationId,
+      maxOccupancy,
+    );
+  }
+
+  /** 按精确预留令牌释放未消费席位。 / Releases an unconsumed public-channel reservation by exact reservationId. */
+  ReleasePublicMapReservation(
+    instanceId: bigint,
+    characterId: bigint,
+    reservationId: string,
+  ): boolean {
+    if (!this.maps.has(instanceId) || this.disposingMaps.has(instanceId)) return false;
+    return this.admission.ReleaseReservation(instanceId, characterId, reservationId, this.Occupants());
   }
 
   /** 查询公共分线占用；准备中的迁移计入人数，过期预留先清理。 / Reports public-channel occupancy including prepared transfers after expiring reservations. */
@@ -1353,6 +1591,68 @@ export class MapHostComponent extends Component<[repository: PlayerRepository, d
       lootContent.Seal();
       trainerContent.Seal();
       playerContent.Seal();
+      const topology = WorldTopologyRegistry.Get();
+      if (topology && topology.HasZone(mapConfig.id)) {
+        const clearancePoints: ZoneContentClearancePoint[] = [];
+        if (monsterContent.IncludesColdContent) {
+          for (const area of GameConfigs.MonsterAreaConfig.GetAll()) {
+            if (area.mapConfigId === mapConfig.id) {
+              clearancePoints.push({
+                label: `monsterArea#${area.id}`,
+                localX: area.spawnX,
+                localZ: area.spawnZ,
+              });
+            }
+          }
+        }
+        for (const spawn of monsterContent.GetSpawns()) {
+          clearancePoints.push({
+            label: `monsterSpawn#${spawn.id}`,
+            localX: spawn.spawnX,
+            localZ: spawn.spawnZ,
+            radiusMeters: spawn.wanderRadius ?? 0,
+          });
+          if (spawn.waypoints) {
+            for (let i = 0; i < spawn.waypoints.length; i += 1) {
+              clearancePoints.push({
+                label: `monsterSpawn#${spawn.id}:wp${i}`,
+                localX: spawn.waypoints[i].x,
+                localZ: spawn.waypoints[i].z,
+              });
+            }
+          }
+        }
+        if (mapConfig.id === 100 && npcContent.IncludesColdContent) {
+          clearancePoints.push(
+            { label: "starterNpc#9001", localX: mapConfig.spatial.spawnX + 3, localZ: mapConfig.spatial.spawnZ },
+            { label: "starterShopNpc#9002", localX: mapConfig.spatial.spawnX + 8, localZ: mapConfig.spatial.spawnZ },
+          );
+        }
+        for (const spawn of npcContent.GetSpawns()) {
+          clearancePoints.push({
+            label: `npcSpawn#${spawn.id}`,
+            localX: spawn.spawnX,
+            localZ: spawn.spawnZ,
+          });
+          if (spawn.waypoints) {
+            for (let i = 0; i < spawn.waypoints.length; i += 1) {
+              clearancePoints.push({
+                label: `npcSpawn#${spawn.id}:wp${i}`,
+                localX: spawn.waypoints[i].x,
+                localZ: spawn.waypoints[i].z,
+              });
+            }
+          }
+        }
+        for (const spawn of interactableContent.GetSpawns()) {
+          clearancePoints.push({
+            label: `interactableSpawn#${spawn.id}`,
+            localX: spawn.spawnX,
+            localZ: spawn.spawnZ,
+          });
+        }
+        topology.ValidateZoneContentClearance(mapConfig.id, clearancePoints);
+      }
       const aoi = scene.AddComponent(MapAoiComponent, definition);
       const map = scene.AddComponent(
         MapComponent,
@@ -1546,6 +1846,7 @@ function toProtocolQuest(value: import("../quest/Quest").QuestState): import("..
 interface PreparedIncomingPlayer {
   readonly map: MapComponent;
   readonly player: PlayerUnit;
+  readonly seamless?: boolean;
 }
 
 export type DynamicMapDisposedNotifier = (

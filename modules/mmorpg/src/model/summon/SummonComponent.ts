@@ -66,6 +66,8 @@ export interface SummonOwnedUnitRequest {
   readonly definition: Readonly<OwnedSummonDefinition>;
   readonly reaction?: OwnedUnitReactionValue;
   readonly autoCastAbilityIds?: readonly number[];
+  /** 2PC Prepare 阶段暂缓挂入目标图 AOI，避免回滚时闪现孤儿召唤物。 / Defers AOI attach during 2PC Prepare until Commit succeeds. */
+  readonly deferAoiAttach?: boolean;
 }
 
 /**

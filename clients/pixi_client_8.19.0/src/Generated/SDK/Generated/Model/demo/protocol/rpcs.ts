@@ -17,6 +17,8 @@ import {
   C2G_MapSnapshotReadyCodec,
   C2G_Ping,
   C2G_PingCodec,
+  C2G_SyncPartyShard,
+  C2G_SyncPartyShardCodec,
   C2M_AcceptQuest,
   C2M_AcceptQuestCodec,
   C2M_AttackMonster,
@@ -103,6 +105,8 @@ import {
   G2C_MapSnapshotReadyCodec,
   G2C_Ping,
   G2C_PingCodec,
+  G2C_SyncPartyShard,
+  G2C_SyncPartyShardCodec,
   M2C_AcceptQuest,
   M2C_AcceptQuestCodec,
   M2C_AttackMonster,
@@ -266,6 +270,13 @@ export const GateProtocol = {
     responseCode: MsgCode.G2C_LogoutCharacter,
     requestCodec: C2G_LogoutCharacterCodec,
     responseCodec: G2C_LogoutCharacterCodec,
+  }),
+  SyncPartyShard: defineRpc<C2G_SyncPartyShard, G2C_SyncPartyShard>({
+    name: "Gate.SyncPartyShard",
+    requestCode: MsgCode.C2G_SyncPartyShard,
+    responseCode: MsgCode.G2C_SyncPartyShard,
+    requestCodec: C2G_SyncPartyShardCodec,
+    responseCodec: G2C_SyncPartyShardCodec,
   }),
 };
 
@@ -564,4 +575,5 @@ export const AllRpcDescriptors = [
   GateProtocol.LogoutCharacter,
   MapProtocol.CancelSkill,
   MapProtocol.InvokeUnitAction,
+  GateProtocol.SyncPartyShard,
 ] as const;

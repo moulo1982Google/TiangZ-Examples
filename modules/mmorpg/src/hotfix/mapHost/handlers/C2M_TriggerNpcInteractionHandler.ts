@@ -1,4 +1,4 @@
-import { type C2M_TriggerNpcInteraction, type M2C_TriggerNpcInteraction, MapProtocol, NpcComponent, NpcContentInteractionTrigger, PlayerUnit } from "#tiangz/module";
+import { type C2M_TriggerNpcInteraction, type M2C_TriggerNpcInteraction, MapComponent, MapProtocol, NpcComponent, NpcContentInteractionTrigger, PlayerUnit } from "#tiangz/module";
 import { unitRpcHandler, type UnitRpcHandler } from "#tiangz/model";
 
 /**
@@ -10,6 +10,7 @@ import { unitRpcHandler, type UnitRpcHandler } from "#tiangz/model";
 export class C2M_TriggerNpcInteractionHandler
   implements UnitRpcHandler<PlayerUnit, C2M_TriggerNpcInteraction, M2C_TriggerNpcInteraction> {
   handle(unit: PlayerUnit, request: C2M_TriggerNpcInteraction): M2C_TriggerNpcInteraction {
+    unit.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(unit);
     if (!isNpcInteractionTrigger(request.trigger)) {
       return { accepted: false };
     }

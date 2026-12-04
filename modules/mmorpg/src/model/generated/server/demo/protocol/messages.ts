@@ -41,6 +41,7 @@ export interface MapEntitySnapshot {
   runtimeProfileRevision: number;
   ownedUnitReaction: number;
   autoCastAbilityIds: readonly number[];
+  isVisualMirror?: boolean;
 }
 
 export const MapEntitySnapshotCodec = {
@@ -202,6 +203,9 @@ export const MapEntitySnapshotCodec = {
       else if (tag.fieldNo === 38 && tag.wireType === 0) {
         (value.autoCastAbilityIds as number[]).push(reader.uint32());
       }
+      else if (tag.fieldNo === 39 && tag.wireType === 0) {
+        value.isVisualMirror = reader.bool();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -249,6 +253,7 @@ export const MapEntitySnapshotCodec = {
     if (value.runtimeProfileRevision !== undefined) writer.uint32(36, value.runtimeProfileRevision);
     if (value.ownedUnitReaction !== undefined) writer.uint32(37, value.ownedUnitReaction);
     for (const item of (value.autoCastAbilityIds ?? [])) writer.uint32(38, item, true);
+    if (value.isVisualMirror !== undefined) writer.bool(39, value.isVisualMirror);
     return writer.finish();
   },
 };
@@ -1845,6 +1850,8 @@ export interface M2G_SecondEnterMap extends IActorResponse {
   knownSkillIds: readonly number[];
   numerics: readonly UnitNumericDelta[];
   proficiencies: readonly SkillProficiencySnapshot[];
+  channelId: number;
+  serverTick: number;
 }
 
 export const M2G_SecondEnterMapCodec = {
@@ -1869,6 +1876,8 @@ export const M2G_SecondEnterMapCodec = {
       knownSkillIds: [],
       numerics: [],
       proficiencies: [],
+      channelId: 0,
+      serverTick: 0,
     };
     while (!reader.eof()) {
       const tag = reader.tag();
@@ -1935,6 +1944,12 @@ export const M2G_SecondEnterMapCodec = {
       else if (tag.fieldNo === 18 && tag.wireType === 2) {
         (value.proficiencies as SkillProficiencySnapshot[]).push(SkillProficiencySnapshotCodec.decode(reader.bytesField()));
       }
+      else if (tag.fieldNo === 19 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else if (tag.fieldNo === 20 && tag.wireType === 0) {
+        value.serverTick = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -1965,6 +1980,8 @@ export const M2G_SecondEnterMapCodec = {
     for (const item of (value.knownSkillIds ?? [])) writer.uint32(16, item, true);
     for (const item of (value.numerics ?? [])) writer.bytes(17, UnitNumericDeltaCodec.encode(item), true);
     for (const item of (value.proficiencies ?? [])) writer.bytes(18, SkillProficiencySnapshotCodec.encode(item), true);
+    if (value.channelId !== undefined) writer.uint32(19, value.channelId);
+    if (value.serverTick !== undefined) writer.uint32(20, value.serverTick);
     return writer.finish();
   },
 };
@@ -2203,6 +2220,8 @@ export interface M2G_EnterMap extends IResponse {
   knownSkillIds: readonly number[];
   numerics: readonly UnitNumericDelta[];
   proficiencies: readonly SkillProficiencySnapshot[];
+  channelId: number;
+  serverTick: number;
 }
 
 export const M2G_EnterMapCodec = {
@@ -2229,6 +2248,8 @@ export const M2G_EnterMapCodec = {
       knownSkillIds: [],
       numerics: [],
       proficiencies: [],
+      channelId: 0,
+      serverTick: 0,
     };
     while (!reader.eof()) {
       const tag = reader.tag();
@@ -2301,6 +2322,12 @@ export const M2G_EnterMapCodec = {
       else if (tag.fieldNo === 20 && tag.wireType === 2) {
         (value.proficiencies as SkillProficiencySnapshot[]).push(SkillProficiencySnapshotCodec.decode(reader.bytesField()));
       }
+      else if (tag.fieldNo === 21 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else if (tag.fieldNo === 22 && tag.wireType === 0) {
+        value.serverTick = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -2333,6 +2360,8 @@ export const M2G_EnterMapCodec = {
     for (const item of (value.knownSkillIds ?? [])) writer.uint32(18, item, true);
     for (const item of (value.numerics ?? [])) writer.bytes(19, UnitNumericDeltaCodec.encode(item), true);
     for (const item of (value.proficiencies ?? [])) writer.bytes(20, SkillProficiencySnapshotCodec.encode(item), true);
+    if (value.channelId !== undefined) writer.uint32(21, value.channelId);
+    if (value.serverTick !== undefined) writer.uint32(22, value.serverTick);
     return writer.finish();
   },
 };
@@ -2422,6 +2451,10 @@ export interface G2M_TransferPlayer extends IActorRequest {
   expectedLocationRevision: bigint;
   targetMapInstanceId: bigint;
   characterId: bigint;
+  seamless?: boolean;
+  targetZoneMapId?: number;
+  reservationId?: string;
+  inPlaceShardSwitch?: boolean;
 }
 
 export const G2M_TransferPlayerCodec = {
@@ -2454,6 +2487,18 @@ export const G2M_TransferPlayerCodec = {
       else if (tag.fieldNo === 7 && tag.wireType === 0) {
         value.characterId = reader.uint64();
       }
+      else if (tag.fieldNo === 8 && tag.wireType === 0) {
+        value.seamless = reader.bool();
+      }
+      else if (tag.fieldNo === 9 && tag.wireType === 0) {
+        value.targetZoneMapId = reader.uint32();
+      }
+      else if (tag.fieldNo === 10 && tag.wireType === 2) {
+        value.reservationId = reader.string();
+      }
+      else if (tag.fieldNo === 11 && tag.wireType === 0) {
+        value.inPlaceShardSwitch = reader.bool();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -2469,6 +2514,10 @@ export const G2M_TransferPlayerCodec = {
     if (value.expectedLocationRevision !== undefined) writer.uint64(5, value.expectedLocationRevision);
     if (value.targetMapInstanceId !== undefined) writer.uint64(6, value.targetMapInstanceId);
     if (value.characterId !== undefined) writer.uint64(7, value.characterId);
+    if (value.seamless !== undefined) writer.bool(8, value.seamless);
+    if (value.targetZoneMapId !== undefined) writer.uint32(9, value.targetZoneMapId);
+    if (value.reservationId !== undefined) writer.string(10, value.reservationId);
+    if (value.inPlaceShardSwitch !== undefined) writer.bool(11, value.inPlaceShardSwitch);
     return writer.finish();
   },
 };
@@ -2499,6 +2548,13 @@ export interface M2G_TransferPlayer extends IActorResponse {
   knownSkillIds: readonly number[];
   numerics: readonly UnitNumericDelta[];
   proficiencies: readonly SkillProficiencySnapshot[];
+  yaw?: number;
+  serverTick?: number;
+  movementSequence?: number;
+  deltaCellX?: number;
+  deltaCellZ?: number;
+  channelId?: number;
+  seamless?: boolean;
 }
 
 export const M2G_TransferPlayerCodec = {
@@ -2605,6 +2661,27 @@ export const M2G_TransferPlayerCodec = {
       else if (tag.fieldNo === 22 && tag.wireType === 2) {
         (value.proficiencies as SkillProficiencySnapshot[]).push(SkillProficiencySnapshotCodec.decode(reader.bytesField()));
       }
+      else if (tag.fieldNo === 23 && tag.wireType === 5) {
+        value.yaw = reader.float();
+      }
+      else if (tag.fieldNo === 24 && tag.wireType === 0) {
+        value.serverTick = reader.uint32();
+      }
+      else if (tag.fieldNo === 25 && tag.wireType === 0) {
+        value.movementSequence = reader.uint32();
+      }
+      else if (tag.fieldNo === 26 && tag.wireType === 0) {
+        value.deltaCellX = reader.sint32();
+      }
+      else if (tag.fieldNo === 27 && tag.wireType === 0) {
+        value.deltaCellZ = reader.sint32();
+      }
+      else if (tag.fieldNo === 28 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else if (tag.fieldNo === 29 && tag.wireType === 0) {
+        value.seamless = reader.bool();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -2639,6 +2716,13 @@ export const M2G_TransferPlayerCodec = {
     for (const item of (value.knownSkillIds ?? [])) writer.uint32(20, item, true);
     for (const item of (value.numerics ?? [])) writer.bytes(21, UnitNumericDeltaCodec.encode(item), true);
     for (const item of (value.proficiencies ?? [])) writer.bytes(22, SkillProficiencySnapshotCodec.encode(item), true);
+    if (value.yaw !== undefined) writer.float(23, value.yaw);
+    if (value.serverTick !== undefined) writer.uint32(24, value.serverTick);
+    if (value.movementSequence !== undefined) writer.uint32(25, value.movementSequence);
+    if (value.deltaCellX !== undefined) writer.sint32(26, value.deltaCellX);
+    if (value.deltaCellZ !== undefined) writer.sint32(27, value.deltaCellZ);
+    if (value.channelId !== undefined) writer.uint32(28, value.channelId);
+    if (value.seamless !== undefined) writer.bool(29, value.seamless);
     return writer.finish();
   },
 };
@@ -2713,6 +2797,8 @@ export interface G2M_InitialSnapshot extends IRequest {
   account: string;
   unitId: number;
   characterId: bigint;
+  expectedMapInstanceId?: bigint;
+  seamless?: boolean;
 }
 
 export const G2M_InitialSnapshotCodec = {
@@ -2737,6 +2823,12 @@ export const G2M_InitialSnapshotCodec = {
       else if (tag.fieldNo === 3 && tag.wireType === 0) {
         value.characterId = reader.uint64();
       }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.expectedMapInstanceId = reader.uint64();
+      }
+      else if (tag.fieldNo === 5 && tag.wireType === 0) {
+        value.seamless = reader.bool();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -2750,6 +2842,8 @@ export const G2M_InitialSnapshotCodec = {
     if (value.account !== undefined) writer.string(1, value.account);
     if (value.unitId !== undefined) writer.uint32(2, value.unitId);
     if (value.characterId !== undefined) writer.uint64(3, value.characterId);
+    if (value.expectedMapInstanceId !== undefined) writer.uint64(4, value.expectedMapInstanceId);
+    if (value.seamless !== undefined) writer.bool(5, value.seamless);
     return writer.finish();
   },
 };
@@ -3056,6 +3150,16 @@ export interface PlayerTransferSnapshot {
   ownedSummons: readonly OwnedSummonTransferSnapshot[];
   displayName?: string;
   moduleStates: readonly PlayerModuleState[];
+  hasTargetPositionOverride?: boolean;
+  targetX?: number;
+  targetY?: number;
+  targetZ?: number;
+  targetYaw?: number;
+  movementContinuation?: MovementContinuationSnapshot;
+  periodicSaveRemainingMs?: number;
+  engagementTargetCharacterId?: bigint;
+  engagementExpiresAtMs?: bigint;
+  seamless?: boolean;
 }
 
 export const PlayerTransferSnapshotCodec = {
@@ -3192,6 +3296,36 @@ export const PlayerTransferSnapshotCodec = {
       else if (tag.fieldNo === 34 && tag.wireType === 2) {
         (value.moduleStates as PlayerModuleState[]).push(PlayerModuleStateCodec.decode(reader.bytesField()));
       }
+      else if (tag.fieldNo === 35 && tag.wireType === 0) {
+        value.hasTargetPositionOverride = reader.bool();
+      }
+      else if (tag.fieldNo === 36 && tag.wireType === 5) {
+        value.targetX = reader.float();
+      }
+      else if (tag.fieldNo === 37 && tag.wireType === 5) {
+        value.targetY = reader.float();
+      }
+      else if (tag.fieldNo === 38 && tag.wireType === 5) {
+        value.targetZ = reader.float();
+      }
+      else if (tag.fieldNo === 39 && tag.wireType === 5) {
+        value.targetYaw = reader.float();
+      }
+      else if (tag.fieldNo === 40 && tag.wireType === 2) {
+        value.movementContinuation = MovementContinuationSnapshotCodec.decode(reader.bytesField());
+      }
+      else if (tag.fieldNo === 41 && tag.wireType === 0) {
+        value.periodicSaveRemainingMs = reader.uint32();
+      }
+      else if (tag.fieldNo === 42 && tag.wireType === 0) {
+        value.engagementTargetCharacterId = reader.uint64();
+      }
+      else if (tag.fieldNo === 43 && tag.wireType === 0) {
+        value.engagementExpiresAtMs = reader.uint64();
+      }
+      else if (tag.fieldNo === 44 && tag.wireType === 0) {
+        value.seamless = reader.bool();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -3233,6 +3367,105 @@ export const PlayerTransferSnapshotCodec = {
     for (const item of (value.ownedSummons ?? [])) writer.bytes(32, OwnedSummonTransferSnapshotCodec.encode(item), true);
     if (value.displayName !== undefined) writer.string(33, value.displayName);
     for (const item of (value.moduleStates ?? [])) writer.bytes(34, PlayerModuleStateCodec.encode(item), true);
+    if (value.hasTargetPositionOverride !== undefined) writer.bool(35, value.hasTargetPositionOverride);
+    if (value.targetX !== undefined) writer.float(36, value.targetX);
+    if (value.targetY !== undefined) writer.float(37, value.targetY);
+    if (value.targetZ !== undefined) writer.float(38, value.targetZ);
+    if (value.targetYaw !== undefined) writer.float(39, value.targetYaw);
+    if (value.movementContinuation !== undefined) writer.bytes(40, MovementContinuationSnapshotCodec.encode(value.movementContinuation));
+    if (value.periodicSaveRemainingMs !== undefined) writer.uint32(41, value.periodicSaveRemainingMs);
+    if (value.engagementTargetCharacterId !== undefined) writer.uint64(42, value.engagementTargetCharacterId);
+    if (value.engagementExpiresAtMs !== undefined) writer.uint64(43, value.engagementExpiresAtMs);
+    if (value.seamless !== undefined) writer.bool(44, value.seamless);
+    return writer.finish();
+  },
+};
+
+export interface MovementContinuationSnapshot {
+  movementSequence: number;
+  inputX: number;
+  inputZ: number;
+  moving: boolean;
+  targetCellX: number;
+  targetCellZ: number;
+  remainingStepTicks: number;
+  elapsedStepTicks: number;
+  gridGoalActive: boolean;
+  gridGoalCellX: number;
+  gridGoalCellZ: number;
+}
+
+export const MovementContinuationSnapshotCodec = {
+  decode(payload: Uint8Array): MovementContinuationSnapshot {
+    const reader = new BinaryReader(payload);
+    const value: MovementContinuationSnapshot = {
+      movementSequence: 0,
+      inputX: 0,
+      inputZ: 0,
+      moving: false,
+      targetCellX: 0,
+      targetCellZ: 0,
+      remainingStepTicks: 0,
+      elapsedStepTicks: 0,
+      gridGoalActive: false,
+      gridGoalCellX: 0,
+      gridGoalCellZ: 0,
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.movementSequence = reader.uint32();
+      }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.inputX = reader.sint32();
+      }
+      else if (tag.fieldNo === 3 && tag.wireType === 0) {
+        value.inputZ = reader.sint32();
+      }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.moving = reader.bool();
+      }
+      else if (tag.fieldNo === 5 && tag.wireType === 0) {
+        value.targetCellX = reader.sint32();
+      }
+      else if (tag.fieldNo === 6 && tag.wireType === 0) {
+        value.targetCellZ = reader.sint32();
+      }
+      else if (tag.fieldNo === 7 && tag.wireType === 0) {
+        value.remainingStepTicks = reader.uint32();
+      }
+      else if (tag.fieldNo === 8 && tag.wireType === 0) {
+        value.elapsedStepTicks = reader.uint32();
+      }
+      else if (tag.fieldNo === 9 && tag.wireType === 0) {
+        value.gridGoalActive = reader.bool();
+      }
+      else if (tag.fieldNo === 10 && tag.wireType === 0) {
+        value.gridGoalCellX = reader.sint32();
+      }
+      else if (tag.fieldNo === 11 && tag.wireType === 0) {
+        value.gridGoalCellZ = reader.sint32();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: MovementContinuationSnapshot): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.movementSequence !== undefined) writer.uint32(1, value.movementSequence);
+    if (value.inputX !== undefined) writer.sint32(2, value.inputX);
+    if (value.inputZ !== undefined) writer.sint32(3, value.inputZ);
+    if (value.moving !== undefined) writer.bool(4, value.moving);
+    if (value.targetCellX !== undefined) writer.sint32(5, value.targetCellX);
+    if (value.targetCellZ !== undefined) writer.sint32(6, value.targetCellZ);
+    if (value.remainingStepTicks !== undefined) writer.uint32(7, value.remainingStepTicks);
+    if (value.elapsedStepTicks !== undefined) writer.uint32(8, value.elapsedStepTicks);
+    if (value.gridGoalActive !== undefined) writer.bool(9, value.gridGoalActive);
+    if (value.gridGoalCellX !== undefined) writer.sint32(10, value.gridGoalCellX);
+    if (value.gridGoalCellZ !== undefined) writer.sint32(11, value.gridGoalCellZ);
     return writer.finish();
   },
 };
@@ -3391,6 +3624,7 @@ export interface DynamicMapAssignmentSnapshot {
   channelId?: number;
   maxPlayers?: number;
   privateRoster?: PrivateMapRoster;
+  softMaxPlayers?: number;
 }
 
 export const DynamicMapAssignmentSnapshotCodec = {
@@ -3421,6 +3655,9 @@ export const DynamicMapAssignmentSnapshotCodec = {
       else if (tag.fieldNo === 6 && tag.wireType === 2) {
         value.privateRoster = PrivateMapRosterCodec.decode(reader.bytesField());
       }
+      else if (tag.fieldNo === 7 && tag.wireType === 0) {
+        value.softMaxPlayers = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -3436,6 +3673,7 @@ export const DynamicMapAssignmentSnapshotCodec = {
     if (value.channelId !== undefined) writer.uint32(4, value.channelId);
     if (value.maxPlayers !== undefined) writer.uint32(5, value.maxPlayers);
     if (value.privateRoster !== undefined) writer.bytes(6, PrivateMapRosterCodec.encode(value.privateRoster));
+    if (value.softMaxPlayers !== undefined) writer.uint32(7, value.softMaxPlayers);
     return writer.finish();
   },
 };
@@ -4133,6 +4371,7 @@ export interface MM2M_CreateAssignedDynamicMap extends IRequest {
   channelId?: number;
   maxPlayers?: number;
   privateRoster?: PrivateMapRoster;
+  softMaxPlayers?: number;
 }
 
 export const MM2M_CreateAssignedDynamicMapCodec = {
@@ -4166,6 +4405,9 @@ export const MM2M_CreateAssignedDynamicMapCodec = {
       else if (tag.fieldNo === 6 && tag.wireType === 2) {
         value.privateRoster = PrivateMapRosterCodec.decode(reader.bytesField());
       }
+      else if (tag.fieldNo === 7 && tag.wireType === 0) {
+        value.softMaxPlayers = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -4182,6 +4424,7 @@ export const MM2M_CreateAssignedDynamicMapCodec = {
     if (value.channelId !== undefined) writer.uint32(4, value.channelId);
     if (value.maxPlayers !== undefined) writer.uint32(5, value.maxPlayers);
     if (value.privateRoster !== undefined) writer.bytes(6, PrivateMapRosterCodec.encode(value.privateRoster));
+    if (value.softMaxPlayers !== undefined) writer.uint32(7, value.softMaxPlayers);
     return writer.finish();
   },
 };
@@ -4191,6 +4434,8 @@ export interface S2MM_AcquirePublicMap extends IRequest {
   mapConfigId: number;
   characterId: bigint;
   preferredInstanceId: bigint;
+  chaseTargetCharacterId?: bigint;
+  partyNamespace?: string;
 }
 
 export const S2MM_AcquirePublicMapCodec = {
@@ -4215,6 +4460,12 @@ export const S2MM_AcquirePublicMapCodec = {
       else if (tag.fieldNo === 3 && tag.wireType === 0) {
         value.preferredInstanceId = reader.uint64();
       }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.chaseTargetCharacterId = reader.uint64();
+      }
+      else if (tag.fieldNo === 5 && tag.wireType === 2) {
+        value.partyNamespace = reader.string();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -4228,6 +4479,8 @@ export const S2MM_AcquirePublicMapCodec = {
     if (value.mapConfigId !== undefined) writer.uint32(1, value.mapConfigId);
     if (value.characterId !== undefined) writer.uint64(2, value.characterId);
     if (value.preferredInstanceId !== undefined) writer.uint64(3, value.preferredInstanceId);
+    if (value.chaseTargetCharacterId !== undefined) writer.uint64(4, value.chaseTargetCharacterId);
+    if (value.partyNamespace !== undefined) writer.string(5, value.partyNamespace);
     return writer.finish();
   },
 };
@@ -4239,6 +4492,7 @@ export interface MM2S_AcquirePublicMap extends IResponse {
   instance: MapInstanceSnapshot;
   channelId: number;
   expiresAtMs: bigint;
+  reservationId?: string;
 }
 
 export const MM2S_AcquirePublicMapCodec = {
@@ -4269,6 +4523,9 @@ export const MM2S_AcquirePublicMapCodec = {
       else if (tag.fieldNo === 3 && tag.wireType === 0) {
         value.expiresAtMs = reader.uint64();
       }
+      else if (tag.fieldNo === 4 && tag.wireType === 2) {
+        value.reservationId = reader.string();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -4284,6 +4541,7 @@ export const MM2S_AcquirePublicMapCodec = {
     if (value.instance !== undefined) writer.bytes(1, MapInstanceSnapshotCodec.encode(value.instance));
     if (value.channelId !== undefined) writer.uint32(2, value.channelId);
     if (value.expiresAtMs !== undefined) writer.uint64(3, value.expiresAtMs);
+    if (value.reservationId !== undefined) writer.string(4, value.reservationId);
     return writer.finish();
   },
 };
@@ -4423,6 +4681,8 @@ export interface MM2M_ReservePublicMap extends IRequest {
   rpcId?: number;
   mapInstanceId: bigint;
   characterId: bigint;
+  reservationId?: string;
+  maxOccupancy?: number;
 }
 
 export const MM2M_ReservePublicMapCodec = {
@@ -4443,6 +4703,12 @@ export const MM2M_ReservePublicMapCodec = {
       else if (tag.fieldNo === 2 && tag.wireType === 0) {
         value.characterId = reader.uint64();
       }
+      else if (tag.fieldNo === 3 && tag.wireType === 2) {
+        value.reservationId = reader.string();
+      }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.maxOccupancy = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -4455,6 +4721,8 @@ export const MM2M_ReservePublicMapCodec = {
     if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
     if (value.mapInstanceId !== undefined) writer.uint64(1, value.mapInstanceId);
     if (value.characterId !== undefined) writer.uint64(2, value.characterId);
+    if (value.reservationId !== undefined) writer.string(3, value.reservationId);
+    if (value.maxOccupancy !== undefined) writer.uint32(4, value.maxOccupancy);
     return writer.finish();
   },
 };
@@ -4510,6 +4778,96 @@ export const M2MM_ReservePublicMapCodec = {
     if (value.accepted !== undefined) writer.bool(1, value.accepted);
     if (value.expiresAtMs !== undefined) writer.uint64(2, value.expiresAtMs);
     if (value.hostOccupied !== undefined) writer.uint32(3, value.hostOccupied);
+    return writer.finish();
+  },
+};
+
+export interface MM2M_ReleasePublicMapReservation extends IRequest {
+  rpcId?: number;
+  mapInstanceId: bigint;
+  characterId: bigint;
+  reservationId: string;
+}
+
+export const MM2M_ReleasePublicMapReservationCodec = {
+  decode(payload: Uint8Array): MM2M_ReleasePublicMapReservation {
+    const reader = new BinaryReader(payload);
+    const value: MM2M_ReleasePublicMapReservation = {
+      mapInstanceId: 0n,
+      characterId: 0n,
+      reservationId: "",
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 90 && tag.wireType === 0) {
+        value.rpcId = reader.uint32();
+      }
+      else if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.mapInstanceId = reader.uint64();
+      }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.characterId = reader.uint64();
+      }
+      else if (tag.fieldNo === 3 && tag.wireType === 2) {
+        value.reservationId = reader.string();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: MM2M_ReleasePublicMapReservation): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
+    if (value.mapInstanceId !== undefined) writer.uint64(1, value.mapInstanceId);
+    if (value.characterId !== undefined) writer.uint64(2, value.characterId);
+    if (value.reservationId !== undefined) writer.string(3, value.reservationId);
+    return writer.finish();
+  },
+};
+
+export interface M2MM_ReleasePublicMapReservation extends IResponse {
+  message?: string;
+  error?: number;
+  rpcId?: number;
+  released: boolean;
+}
+
+export const M2MM_ReleasePublicMapReservationCodec = {
+  decode(payload: Uint8Array): M2MM_ReleasePublicMapReservation {
+    const reader = new BinaryReader(payload);
+    const value: M2MM_ReleasePublicMapReservation = {
+      released: false,
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 92 && tag.wireType === 2) {
+        value.message = reader.string();
+      }
+      else if (tag.fieldNo === 91 && tag.wireType === 0) {
+        value.error = reader.uint32();
+      }
+      else if (tag.fieldNo === 90 && tag.wireType === 0) {
+        value.rpcId = reader.uint32();
+      }
+      else if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.released = reader.bool();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: M2MM_ReleasePublicMapReservation): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.message !== undefined) writer.string(92, value.message);
+    if (value.error !== undefined) writer.uint32(91, value.error);
+    if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
+    if (value.released !== undefined) writer.bool(1, value.released);
     return writer.finish();
   },
 };
@@ -4896,6 +5254,10 @@ export interface M2M_CommitPlayerTransferResponse extends IResponse {
   characterId: bigint;
   gold: bigint;
   ownerGeneration: bigint;
+  yaw?: number;
+  serverTick?: number;
+  movementSequence?: number;
+  channelId?: number;
 }
 
 export const M2M_CommitPlayerTransferResponseCodec = {
@@ -4986,6 +5348,18 @@ export const M2M_CommitPlayerTransferResponseCodec = {
       else if (tag.fieldNo === 18 && tag.wireType === 0) {
         value.ownerGeneration = reader.uint64();
       }
+      else if (tag.fieldNo === 19 && tag.wireType === 5) {
+        value.yaw = reader.float();
+      }
+      else if (tag.fieldNo === 20 && tag.wireType === 0) {
+        value.serverTick = reader.uint32();
+      }
+      else if (tag.fieldNo === 21 && tag.wireType === 0) {
+        value.movementSequence = reader.uint32();
+      }
+      else if (tag.fieldNo === 22 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -5016,6 +5390,10 @@ export const M2M_CommitPlayerTransferResponseCodec = {
     if (value.characterId !== undefined) writer.uint64(16, value.characterId);
     if (value.gold !== undefined) writer.uint64(17, value.gold);
     if (value.ownerGeneration !== undefined) writer.uint64(18, value.ownerGeneration);
+    if (value.yaw !== undefined) writer.float(19, value.yaw);
+    if (value.serverTick !== undefined) writer.uint32(20, value.serverTick);
+    if (value.movementSequence !== undefined) writer.uint32(21, value.movementSequence);
+    if (value.channelId !== undefined) writer.uint32(22, value.channelId);
     return writer.finish();
   },
 };
@@ -6920,6 +7298,128 @@ export const M2S_InspectDynamicMapCodec = {
   },
 };
 
+export interface M2G_RequestSeamlessHandoff extends IActorMessage {
+  characterId: bigint;
+  unitId: number;
+  sourceMapInstanceId: bigint;
+  sourceActorInstanceId: number;
+  gateEpoch: bigint;
+  worldId: number;
+  targetZoneMapId: number;
+  chaseTargetCharacterId?: bigint;
+  partyNamespace?: string;
+}
+
+export const M2G_RequestSeamlessHandoffCodec = {
+  decode(payload: Uint8Array): M2G_RequestSeamlessHandoff {
+    const reader = new BinaryReader(payload);
+    const value: M2G_RequestSeamlessHandoff = {
+      characterId: 0n,
+      unitId: 0,
+      sourceMapInstanceId: 0n,
+      sourceActorInstanceId: 0,
+      gateEpoch: 0n,
+      worldId: 0,
+      targetZoneMapId: 0,
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.characterId = reader.uint64();
+      }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.unitId = reader.uint32();
+      }
+      else if (tag.fieldNo === 3 && tag.wireType === 0) {
+        value.sourceMapInstanceId = reader.uint64();
+      }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.sourceActorInstanceId = reader.uint32();
+      }
+      else if (tag.fieldNo === 5 && tag.wireType === 0) {
+        value.gateEpoch = reader.uint64();
+      }
+      else if (tag.fieldNo === 6 && tag.wireType === 0) {
+        value.worldId = reader.uint32();
+      }
+      else if (tag.fieldNo === 7 && tag.wireType === 0) {
+        value.targetZoneMapId = reader.uint32();
+      }
+      else if (tag.fieldNo === 8 && tag.wireType === 0) {
+        value.chaseTargetCharacterId = reader.uint64();
+      }
+      else if (tag.fieldNo === 9 && tag.wireType === 2) {
+        value.partyNamespace = reader.string();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: M2G_RequestSeamlessHandoff): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.characterId !== undefined) writer.uint64(1, value.characterId);
+    if (value.unitId !== undefined) writer.uint32(2, value.unitId);
+    if (value.sourceMapInstanceId !== undefined) writer.uint64(3, value.sourceMapInstanceId);
+    if (value.sourceActorInstanceId !== undefined) writer.uint32(4, value.sourceActorInstanceId);
+    if (value.gateEpoch !== undefined) writer.uint64(5, value.gateEpoch);
+    if (value.worldId !== undefined) writer.uint32(6, value.worldId);
+    if (value.targetZoneMapId !== undefined) writer.uint32(7, value.targetZoneMapId);
+    if (value.chaseTargetCharacterId !== undefined) writer.uint64(8, value.chaseTargetCharacterId);
+    if (value.partyNamespace !== undefined) writer.string(9, value.partyNamespace);
+    return writer.finish();
+  },
+};
+
+export interface S2MM_RecordZoneCrossing extends IActorMessage {
+  characterId: bigint;
+  mapConfigId: number;
+  mapInstanceId: bigint;
+  channelId: number;
+}
+
+export const S2MM_RecordZoneCrossingCodec = {
+  decode(payload: Uint8Array): S2MM_RecordZoneCrossing {
+    const reader = new BinaryReader(payload);
+    const value: S2MM_RecordZoneCrossing = {
+      characterId: 0n,
+      mapConfigId: 0,
+      mapInstanceId: 0n,
+      channelId: 0,
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.characterId = reader.uint64();
+      }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.mapConfigId = reader.uint32();
+      }
+      else if (tag.fieldNo === 3 && tag.wireType === 0) {
+        value.mapInstanceId = reader.uint64();
+      }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: S2MM_RecordZoneCrossing): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.characterId !== undefined) writer.uint64(1, value.characterId);
+    if (value.mapConfigId !== undefined) writer.uint32(2, value.mapConfigId);
+    if (value.mapInstanceId !== undefined) writer.uint64(3, value.mapInstanceId);
+    if (value.channelId !== undefined) writer.uint32(4, value.channelId);
+    return writer.finish();
+  },
+};
+
 export interface C2S_GetLoginServiceAddr extends IRequest {
   rpcId?: number;
   account?: string;
@@ -7445,6 +7945,7 @@ export interface C2G_LoginGate extends IRequest {
   account: string;
   token: string;
   characterId?: bigint;
+  supportsSeamlessHandoff?: boolean;
 }
 
 export const C2G_LoginGateCodec = {
@@ -7468,6 +7969,9 @@ export const C2G_LoginGateCodec = {
       else if (tag.fieldNo === 3 && tag.wireType === 0) {
         value.characterId = reader.uint64();
       }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.supportsSeamlessHandoff = reader.bool();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -7481,6 +7985,7 @@ export const C2G_LoginGateCodec = {
     if (value.account !== undefined) writer.string(1, value.account);
     if (value.token !== undefined) writer.string(2, value.token);
     if (value.characterId !== undefined) writer.uint64(3, value.characterId);
+    if (value.supportsSeamlessHandoff !== undefined) writer.bool(4, value.supportsSeamlessHandoff);
     return writer.finish();
   },
 };
@@ -7600,6 +8105,12 @@ export interface G2C_EnterMap extends IResponse {
   knownSkillIds: readonly number[];
   numerics: readonly UnitNumericDelta[];
   proficiencies: readonly SkillProficiencySnapshot[];
+  worldId?: number;
+  zoneOriginX?: number;
+  zoneOriginY?: number;
+  zoneOriginZ?: number;
+  channelId?: number;
+  serverTick?: number;
 }
 
 export const G2C_EnterMapCodec = {
@@ -7702,6 +8213,24 @@ export const G2C_EnterMapCodec = {
       else if (tag.fieldNo === 21 && tag.wireType === 2) {
         (value.proficiencies as SkillProficiencySnapshot[]).push(SkillProficiencySnapshotCodec.decode(reader.bytesField()));
       }
+      else if (tag.fieldNo === 22 && tag.wireType === 0) {
+        value.worldId = reader.uint32();
+      }
+      else if (tag.fieldNo === 23 && tag.wireType === 5) {
+        value.zoneOriginX = reader.float();
+      }
+      else if (tag.fieldNo === 24 && tag.wireType === 5) {
+        value.zoneOriginY = reader.float();
+      }
+      else if (tag.fieldNo === 25 && tag.wireType === 5) {
+        value.zoneOriginZ = reader.float();
+      }
+      else if (tag.fieldNo === 26 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else if (tag.fieldNo === 27 && tag.wireType === 0) {
+        value.serverTick = reader.uint32();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -7735,6 +8264,12 @@ export const G2C_EnterMapCodec = {
     for (const item of (value.knownSkillIds ?? [])) writer.uint32(19, item, true);
     for (const item of (value.numerics ?? [])) writer.bytes(20, UnitNumericDeltaCodec.encode(item), true);
     for (const item of (value.proficiencies ?? [])) writer.bytes(21, SkillProficiencySnapshotCodec.encode(item), true);
+    if (value.worldId !== undefined) writer.uint32(22, value.worldId);
+    if (value.zoneOriginX !== undefined) writer.float(23, value.zoneOriginX);
+    if (value.zoneOriginY !== undefined) writer.float(24, value.zoneOriginY);
+    if (value.zoneOriginZ !== undefined) writer.float(25, value.zoneOriginZ);
+    if (value.channelId !== undefined) writer.uint32(26, value.channelId);
+    if (value.serverTick !== undefined) writer.uint32(27, value.serverTick);
     return writer.finish();
   },
 };
@@ -8141,6 +8676,7 @@ export const G2C_SessionReplacedCodec = {
 export interface C2G_MapSnapshotReady extends IRequest {
   rpcId?: number;
   unitId: number;
+  expectedMapInstanceId?: bigint;
 }
 
 export const C2G_MapSnapshotReadyCodec = {
@@ -8157,6 +8693,9 @@ export const C2G_MapSnapshotReadyCodec = {
       else if (tag.fieldNo === 1 && tag.wireType === 0) {
         value.unitId = reader.uint32();
       }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.expectedMapInstanceId = reader.uint64();
+      }
       else {
         reader.skip(tag.wireType);
       }
@@ -8168,6 +8707,7 @@ export const C2G_MapSnapshotReadyCodec = {
     const writer = new BinaryWriter();
     if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
     if (value.unitId !== undefined) writer.uint32(1, value.unitId);
+    if (value.expectedMapInstanceId !== undefined) writer.uint64(2, value.expectedMapInstanceId);
     return writer.finish();
   },
 };
@@ -12693,6 +13233,269 @@ export const M2C_InvokeUnitActionCodec = {
     if (value.error !== undefined) writer.uint32(91, value.error);
     if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
     if (value.payload !== undefined) writer.bytes(1, value.payload);
+    return writer.finish();
+  },
+};
+
+export interface G2C_SeamlessZoneHandoff extends IMessage {
+  handoffEpoch: number;
+  worldId: number;
+  mapService: string;
+  mapId: number;
+  mapInstanceId: bigint;
+  channelId: number;
+  unitId: number;
+  zoneOriginX: number;
+  zoneOriginY: number;
+  zoneOriginZ: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  deltaCellX: number;
+  deltaCellZ: number;
+  serverTick: number;
+  movementSequence: number;
+  fixedUpdateMs: number;
+  spatialMode: number;
+  navigationVersion: string;
+  navigationHash: string;
+  widthCells: number;
+  depthCells: number;
+  cellSizeMeters: number;
+}
+
+export const G2C_SeamlessZoneHandoffCodec = {
+  decode(payload: Uint8Array): G2C_SeamlessZoneHandoff {
+    const reader = new BinaryReader(payload);
+    const value: G2C_SeamlessZoneHandoff = {
+      handoffEpoch: 0,
+      worldId: 0,
+      mapService: "",
+      mapId: 0,
+      mapInstanceId: 0n,
+      channelId: 0,
+      unitId: 0,
+      zoneOriginX: 0,
+      zoneOriginY: 0,
+      zoneOriginZ: 0,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      deltaCellX: 0,
+      deltaCellZ: 0,
+      serverTick: 0,
+      movementSequence: 0,
+      fixedUpdateMs: 0,
+      spatialMode: 0,
+      navigationVersion: "",
+      navigationHash: "",
+      widthCells: 0,
+      depthCells: 0,
+      cellSizeMeters: 0,
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.handoffEpoch = reader.uint32();
+      }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.worldId = reader.uint32();
+      }
+      else if (tag.fieldNo === 3 && tag.wireType === 2) {
+        value.mapService = reader.string();
+      }
+      else if (tag.fieldNo === 4 && tag.wireType === 0) {
+        value.mapId = reader.uint32();
+      }
+      else if (tag.fieldNo === 5 && tag.wireType === 0) {
+        value.mapInstanceId = reader.uint64();
+      }
+      else if (tag.fieldNo === 6 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else if (tag.fieldNo === 7 && tag.wireType === 0) {
+        value.unitId = reader.uint32();
+      }
+      else if (tag.fieldNo === 8 && tag.wireType === 5) {
+        value.zoneOriginX = reader.float();
+      }
+      else if (tag.fieldNo === 9 && tag.wireType === 5) {
+        value.zoneOriginY = reader.float();
+      }
+      else if (tag.fieldNo === 10 && tag.wireType === 5) {
+        value.zoneOriginZ = reader.float();
+      }
+      else if (tag.fieldNo === 11 && tag.wireType === 5) {
+        value.x = reader.float();
+      }
+      else if (tag.fieldNo === 12 && tag.wireType === 5) {
+        value.y = reader.float();
+      }
+      else if (tag.fieldNo === 13 && tag.wireType === 5) {
+        value.z = reader.float();
+      }
+      else if (tag.fieldNo === 14 && tag.wireType === 5) {
+        value.yaw = reader.float();
+      }
+      else if (tag.fieldNo === 15 && tag.wireType === 0) {
+        value.deltaCellX = reader.sint32();
+      }
+      else if (tag.fieldNo === 16 && tag.wireType === 0) {
+        value.deltaCellZ = reader.sint32();
+      }
+      else if (tag.fieldNo === 17 && tag.wireType === 0) {
+        value.serverTick = reader.uint32();
+      }
+      else if (tag.fieldNo === 18 && tag.wireType === 0) {
+        value.movementSequence = reader.uint32();
+      }
+      else if (tag.fieldNo === 19 && tag.wireType === 0) {
+        value.fixedUpdateMs = reader.uint32();
+      }
+      else if (tag.fieldNo === 20 && tag.wireType === 0) {
+        value.spatialMode = reader.uint32();
+      }
+      else if (tag.fieldNo === 21 && tag.wireType === 2) {
+        value.navigationVersion = reader.string();
+      }
+      else if (tag.fieldNo === 22 && tag.wireType === 2) {
+        value.navigationHash = reader.string();
+      }
+      else if (tag.fieldNo === 23 && tag.wireType === 0) {
+        value.widthCells = reader.uint32();
+      }
+      else if (tag.fieldNo === 24 && tag.wireType === 0) {
+        value.depthCells = reader.uint32();
+      }
+      else if (tag.fieldNo === 25 && tag.wireType === 5) {
+        value.cellSizeMeters = reader.float();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: G2C_SeamlessZoneHandoff): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.handoffEpoch !== undefined) writer.uint32(1, value.handoffEpoch);
+    if (value.worldId !== undefined) writer.uint32(2, value.worldId);
+    if (value.mapService !== undefined) writer.string(3, value.mapService);
+    if (value.mapId !== undefined) writer.uint32(4, value.mapId);
+    if (value.mapInstanceId !== undefined) writer.uint64(5, value.mapInstanceId);
+    if (value.channelId !== undefined) writer.uint32(6, value.channelId);
+    if (value.unitId !== undefined) writer.uint32(7, value.unitId);
+    if (value.zoneOriginX !== undefined) writer.float(8, value.zoneOriginX);
+    if (value.zoneOriginY !== undefined) writer.float(9, value.zoneOriginY);
+    if (value.zoneOriginZ !== undefined) writer.float(10, value.zoneOriginZ);
+    if (value.x !== undefined) writer.float(11, value.x);
+    if (value.y !== undefined) writer.float(12, value.y);
+    if (value.z !== undefined) writer.float(13, value.z);
+    if (value.yaw !== undefined) writer.float(14, value.yaw);
+    if (value.deltaCellX !== undefined) writer.sint32(15, value.deltaCellX);
+    if (value.deltaCellZ !== undefined) writer.sint32(16, value.deltaCellZ);
+    if (value.serverTick !== undefined) writer.uint32(17, value.serverTick);
+    if (value.movementSequence !== undefined) writer.uint32(18, value.movementSequence);
+    if (value.fixedUpdateMs !== undefined) writer.uint32(19, value.fixedUpdateMs);
+    if (value.spatialMode !== undefined) writer.uint32(20, value.spatialMode);
+    if (value.navigationVersion !== undefined) writer.string(21, value.navigationVersion);
+    if (value.navigationHash !== undefined) writer.string(22, value.navigationHash);
+    if (value.widthCells !== undefined) writer.uint32(23, value.widthCells);
+    if (value.depthCells !== undefined) writer.uint32(24, value.depthCells);
+    if (value.cellSizeMeters !== undefined) writer.float(25, value.cellSizeMeters);
+    return writer.finish();
+  },
+};
+
+export interface C2G_SyncPartyShard extends IRequest {
+  rpcId?: number;
+  partyNamespace: string;
+}
+
+export const C2G_SyncPartyShardCodec = {
+  decode(payload: Uint8Array): C2G_SyncPartyShard {
+    const reader = new BinaryReader(payload);
+    const value: C2G_SyncPartyShard = {
+      partyNamespace: "",
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 90 && tag.wireType === 0) {
+        value.rpcId = reader.uint32();
+      }
+      else if (tag.fieldNo === 1 && tag.wireType === 2) {
+        value.partyNamespace = reader.string();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: C2G_SyncPartyShard): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
+    if (value.partyNamespace !== undefined) writer.string(1, value.partyNamespace);
+    return writer.finish();
+  },
+};
+
+export interface G2C_SyncPartyShard extends IResponse {
+  message?: string;
+  error?: number;
+  rpcId?: number;
+  switched: boolean;
+  mapInstanceId: bigint;
+  channelId: number;
+}
+
+export const G2C_SyncPartyShardCodec = {
+  decode(payload: Uint8Array): G2C_SyncPartyShard {
+    const reader = new BinaryReader(payload);
+    const value: G2C_SyncPartyShard = {
+      switched: false,
+      mapInstanceId: 0n,
+      channelId: 0,
+    };
+    while (!reader.eof()) {
+      const tag = reader.tag();
+      if (tag.fieldNo === 92 && tag.wireType === 2) {
+        value.message = reader.string();
+      }
+      else if (tag.fieldNo === 91 && tag.wireType === 0) {
+        value.error = reader.uint32();
+      }
+      else if (tag.fieldNo === 90 && tag.wireType === 0) {
+        value.rpcId = reader.uint32();
+      }
+      else if (tag.fieldNo === 1 && tag.wireType === 0) {
+        value.switched = reader.bool();
+      }
+      else if (tag.fieldNo === 2 && tag.wireType === 0) {
+        value.mapInstanceId = reader.uint64();
+      }
+      else if (tag.fieldNo === 3 && tag.wireType === 0) {
+        value.channelId = reader.uint32();
+      }
+      else {
+        reader.skip(tag.wireType);
+      }
+    }
+    return value;
+  },
+
+  encode(value: G2C_SyncPartyShard): Uint8Array {
+    const writer = new BinaryWriter();
+    if (value.message !== undefined) writer.string(92, value.message);
+    if (value.error !== undefined) writer.uint32(91, value.error);
+    if (value.rpcId !== undefined) writer.uint32(90, value.rpcId);
+    if (value.switched !== undefined) writer.bool(1, value.switched);
+    if (value.mapInstanceId !== undefined) writer.uint64(2, value.mapInstanceId);
+    if (value.channelId !== undefined) writer.uint32(3, value.channelId);
     return writer.finish();
   },
 };

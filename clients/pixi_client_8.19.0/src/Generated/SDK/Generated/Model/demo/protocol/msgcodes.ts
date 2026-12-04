@@ -112,6 +112,9 @@ export const OuterMessage = {
   M2C_CancelSkill: 10109,
   C2M_InvokeUnitAction: 10110,
   M2C_InvokeUnitAction: 10111,
+  G2C_SeamlessZoneHandoff: 10116,
+  C2G_SyncPartyShard: 10117,
+  G2C_SyncPartyShard: 10118,
 } as const;
 
 export const MsgCode = {

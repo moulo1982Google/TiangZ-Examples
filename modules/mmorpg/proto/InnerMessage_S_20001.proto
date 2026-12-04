@@ -61,6 +61,8 @@ message M2G_SecondEnterMap // IActorResponse
   repeated uint32 known_skill_ids = 16;
   repeated UnitNumericDelta numerics = 17;
   repeated SkillProficiencySnapshot proficiencies = 18;
+  uint32 channel_id = 19;
+  uint32 server_tick = 20;
 }
 
 //ResponseType M2G_RebindPlayerGate
@@ -120,6 +122,8 @@ message M2G_EnterMap // IResponse
   repeated uint32 known_skill_ids = 18;
   repeated UnitNumericDelta numerics = 19;
   repeated SkillProficiencySnapshot proficiencies = 20;
+  uint32 channel_id = 21;
+  uint32 server_tick = 22;
 }
 
 //ResponseType M2G_ClaimStarterDungeonEntry
@@ -147,6 +151,10 @@ message G2M_TransferPlayer // IActorRequest
   uint64 expected_location_revision = 5;
   uint64 target_map_instance_id = 6;
   uint64 character_id = 7;
+  optional bool seamless = 8;
+  optional uint32 target_zone_map_id = 9;
+  optional string reservation_id = 10;
+  optional bool in_place_shard_switch = 11;
 }
 
 message M2G_TransferPlayer // IActorResponse
@@ -173,6 +181,13 @@ message M2G_TransferPlayer // IActorResponse
   repeated uint32 known_skill_ids = 20;
   repeated UnitNumericDelta numerics = 21;
   repeated SkillProficiencySnapshot proficiencies = 22;
+  optional float yaw = 23;
+  optional uint32 server_tick = 24;
+  optional uint32 movement_sequence = 25;
+  optional sint32 delta_cell_x = 26;
+  optional sint32 delta_cell_z = 27;
+  optional uint32 channel_id = 28;
+  optional bool seamless = 29;
 }
 
 // @ets.msg protocol=Gate method=MapReady
@@ -195,6 +210,8 @@ message G2M_InitialSnapshot // IRequest
   string account = 1;
   uint32 unit_id = 2;
   uint64 character_id = 3;
+  optional uint64 expected_map_instance_id = 4;
+  optional bool seamless = 5;
 }
 
 message M2G_InitialSnapshot // IResponse
@@ -287,6 +304,32 @@ message PlayerTransferSnapshot
   repeated OwnedSummonTransferSnapshot owned_summons = 32;
   optional string display_name = 33;
   repeated PlayerModuleState module_states = 34;
+  optional bool has_target_position_override = 35;
+  optional float target_x = 36;
+  optional float target_y = 37;
+  optional float target_z = 38;
+  optional float target_yaw = 39;
+  optional MovementContinuationSnapshot movement_continuation = 40;
+  optional uint32 periodic_save_remaining_ms = 41;
+  optional uint64 engagement_target_character_id = 42;
+  optional uint64 engagement_expires_at_ms = 43;
+  optional bool seamless = 44;
+}
+
+// 跨Zone/跨分片迁移时继承的移动意图、单调序号与Grid2D亚格相位。
+message MovementContinuationSnapshot
+{
+  uint32 movement_sequence = 1;
+  sint32 input_x = 2;
+  sint32 input_z = 3;
+  bool moving = 4;
+  sint32 target_cell_x = 5;
+  sint32 target_cell_z = 6;
+  uint32 remaining_step_ticks = 7;
+  uint32 elapsed_step_ticks = 8;
+  bool grid_goal_active = 9;
+  sint32 grid_goal_cell_x = 10;
+  sint32 grid_goal_cell_z = 11;
 }
 
 // 模块拥有的有界状态；框架不解释 payload。
@@ -325,6 +368,7 @@ message DynamicMapAssignmentSnapshot
   optional uint32 channel_id = 4;
   optional uint32 max_players = 5;
   optional PrivateMapRoster private_roster = 6;
+  optional uint32 soft_max_players = 7;
 }
 
 //ResponseType L2S_ResolveMapInstance
@@ -445,6 +489,7 @@ message MM2M_CreateAssignedDynamicMap // IRequest
   optional uint32 channel_id = 4;
   optional uint32 max_players = 5;
   optional PrivateMapRoster private_roster = 6;
+  optional uint32 soft_max_players = 7;
 }
 
 // 公共分线管理只接受内部调用；角色身份由已鉴权业务提供。
@@ -455,12 +500,15 @@ message S2MM_AcquirePublicMap // IRequest
   uint32 map_config_id = 1;
   uint64 character_id = 2;
   uint64 preferred_instance_id = 3;
+  optional uint64 chase_target_character_id = 4;
+  optional string party_namespace = 5;
 }
 message MM2S_AcquirePublicMap // IResponse
 {
   MapInstanceSnapshot instance = 1;
   uint32 channel_id = 2;
   uint64 expires_at_ms = 3;
+  optional string reservation_id = 4;
 }
 
 //ResponseType MM2S_ListPublicMaps
@@ -488,12 +536,27 @@ message MM2M_ReservePublicMap // IRequest
 {
   uint64 map_instance_id = 1;
   uint64 character_id = 2;
+  optional string reservation_id = 3;
+  optional uint32 max_occupancy = 4;
 }
 message M2MM_ReservePublicMap // IResponse
 {
   bool accepted = 1;
   uint64 expires_at_ms = 2;
   optional uint32 host_occupied = 3;
+}
+
+//ResponseType M2MM_ReleasePublicMapReservation
+// @ets.msg protocol=PublicMapHost method=ReleaseReservation
+message MM2M_ReleasePublicMapReservation // IRequest
+{
+  uint64 map_instance_id = 1;
+  uint64 character_id = 2;
+  string reservation_id = 3;
+}
+message M2MM_ReleasePublicMapReservation // IResponse
+{
+  bool released = 1;
 }
 
 //ResponseType M2MM_PublicMapStatus
@@ -571,6 +634,10 @@ message M2M_CommitPlayerTransferResponse // IResponse
   uint64 character_id = 16;
   uint64 gold = 17;
   uint64 owner_generation = 18;
+  optional float yaw = 19;
+  optional uint32 server_tick = 20;
+  optional uint32 movement_sequence = 21;
+  optional uint32 channel_id = 22;
 }
 
 //ResponseType M2M_AbortPlayerTransferResponse
@@ -884,4 +951,29 @@ message M2S_InspectDynamicMap // IResponse
   // recovering, unknown, creating, active, lost, disposed
   string state = 1;
   uint64 map_instance_id = 2;
+}
+
+// MapHost检测到玩家越过Zone迟滞线时发往Gate的单向建议；Gate仍作为唯一事务总控，严禁反转锁序。
+// @ets.msg protocol=Gate method=RequestSeamlessHandoff
+message M2G_RequestSeamlessHandoff // IActorMessage
+{
+  uint64 character_id = 1;
+  uint32 unit_id = 2;
+  uint64 source_map_instance_id = 3;
+  uint32 source_actor_instance_id = 4;
+  uint64 gate_epoch = 5;
+  uint32 world_id = 6;
+  uint32 target_zone_map_id = 7;
+  optional uint64 chase_target_character_id = 8;
+  optional string party_namespace = 9;
+}
+
+// 玩家跨Zone落定某分片后通知MapManager更新短时效跨区去向表（供追击亲和性使用）。
+// @ets.msg protocol=PublicMap method=RecordZoneCrossing
+message S2MM_RecordZoneCrossing // IActorMessage
+{
+  uint64 character_id = 1;
+  uint32 map_config_id = 2;
+  uint64 map_instance_id = 3;
+  uint32 channel_id = 4;
 }

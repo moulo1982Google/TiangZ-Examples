@@ -1,4 +1,4 @@
-import { type C2M_TriggerMonsterSignal, type M2C_TriggerMonsterSignal, MapProtocol, MonsterComponent, PlayerUnit } from "#tiangz/module";
+import { type C2M_TriggerMonsterSignal, type M2C_TriggerMonsterSignal, MapComponent, MapProtocol, MonsterComponent, PlayerUnit } from "#tiangz/module";
 import { unitRpcHandler, type UnitRpcHandler } from "#tiangz/model";
 
 /**
@@ -10,6 +10,7 @@ import { unitRpcHandler, type UnitRpcHandler } from "#tiangz/model";
 export class C2M_TriggerMonsterSignalHandler
   implements UnitRpcHandler<PlayerUnit, C2M_TriggerMonsterSignal, M2C_TriggerMonsterSignal> {
   handle(unit: PlayerUnit, request: C2M_TriggerMonsterSignal): M2C_TriggerMonsterSignal {
+    unit.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(unit);
     return {
       accepted: unit.DomainScene().GetComponent(MonsterComponent).TriggerContentSignal(
         unit,

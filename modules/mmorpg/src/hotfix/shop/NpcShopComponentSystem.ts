@@ -33,6 +33,7 @@ export class NpcShopComponentSystem extends NpcShopComponent {
   protected override OnDestroy(): void {}
 
   Open(player: import("#tiangz/module").PlayerUnit, npcUnitId: number): M2C_OpenNpcShop {
+    this.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(player);
     const npc = this.npc.ValidateShopInteraction(player, npcUnitId);
     const inventory = player.GetComponent(ItemComponent).Snapshot();
     const itemConfigIds = npc.ShopItemConfigIds.length > 0
@@ -70,6 +71,7 @@ export class NpcShopComponentSystem extends NpcShopComponent {
     player: import("#tiangz/module").PlayerUnit,
     request: C2M_BuyNpcShopItem,
   ): Promise<M2C_BuyNpcShopItem> {
+    this.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(player);
     const npc = this.npc.ValidateShopInteraction(player, request.npcUnitId);
     validateOperationId(request.operationId);
     requireShopCount(request.count);
@@ -148,6 +150,7 @@ export class NpcShopComponentSystem extends NpcShopComponent {
     player: import("#tiangz/module").PlayerUnit,
     request: C2M_SellItem,
   ): Promise<M2C_SellItem> {
+    this.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(player);
     this.npc.ValidateShopInteraction(player, request.npcUnitId);
     validateOperationId(request.operationId);
     requireShopCount(request.count);

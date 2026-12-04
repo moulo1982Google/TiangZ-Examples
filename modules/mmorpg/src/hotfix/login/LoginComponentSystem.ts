@@ -43,9 +43,18 @@ export class LoginComponentSystem extends LoginComponent {
     this.loginCounts.set(account, loginCount);
     const gate = SelectStickyGate(account, this.gateScenes);
     const characters: import("#tiangz/module").CharacterSummary[] = [];
+    let selectedLastMapId: number | undefined;
+    let selectedLastMapInstanceId: bigint | undefined;
     for (const character of catalog.data.characters) {
       const summary = toSummary(character);
       const saved = await this.playerRepository?.Load(character.characterId);
+      if (selected && character.characterId === selected.characterId && saved?.data.runtime?.player) {
+        const savedPlayer = saved.data.runtime.player;
+        if (savedPlayer.mapId > 0) {
+          selectedLastMapId = savedPlayer.mapId;
+          selectedLastMapInstanceId = savedPlayer.mapInstanceId;
+        }
+      }
       const progression = saved?.data.progression;
       if (progression) {
         if (progression.account !== account || progression.characterId !== character.characterId) {
@@ -71,6 +80,8 @@ export class LoginComponentSystem extends LoginComponent {
         characterId: selected.characterId,
         playerConfigId: selected.playerConfigId,
         displayName: selected.name,
+        lastMapId: selectedLastMapId,
+        lastMapInstanceId: selectedLastMapInstanceId,
       }) : "",
       gateName: gate.name,
       gateIp: gate.outerIp ?? gate.innerIp,

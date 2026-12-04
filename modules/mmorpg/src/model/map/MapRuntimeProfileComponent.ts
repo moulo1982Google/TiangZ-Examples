@@ -27,6 +27,7 @@ export interface MapRuntimeSpatialProfile {
   readonly spawnZ: number;
   readonly spawnYaw: number;
   readonly navigationAsset: string;
+  readonly navigationVersion?: string;
   readonly navigationHash: string;
   readonly externalMovementSnapshots?: ExternalMovementSnapshotProfile;
 }
@@ -135,6 +136,7 @@ export function freezeSpatialProfile(profile: MapRuntimeSpatialProfile): Readonl
     spawnZ: profile.spawnZ,
     spawnYaw: profile.spawnYaw,
     navigationAsset: profile.navigationAsset ?? "",
+    ...(profile.navigationVersion ? { navigationVersion: profile.navigationVersion } : {}),
     navigationHash: profile.navigationHash ?? "",
     externalMovementSnapshots: externalMovementSnapshots
       ? Object.freeze({ maxDeltaMeters: externalMovementSnapshots.maxDeltaMeters })

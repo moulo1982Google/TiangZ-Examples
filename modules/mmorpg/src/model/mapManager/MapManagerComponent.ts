@@ -17,9 +17,10 @@ import type {
   S2MM_MapHostHeartbeat,
   S2MM_RegisterMapHost,
 } from "../generated/server/demo/protocol/messages";
-import { MapHostControlProtocol, PublicMapHostProtocol, DynamicMapProtocol } from "../generated/server/demo/protocol/rpcs";
-import type { MM2S_AcquirePublicMap, PublicMapChannelSnapshot, S2MM_AcquirePublicMap } from "../generated/server/demo/protocol/messages";
+import { MapHostControlProtocol, PublicMapHostProtocol, DynamicMapProtocol, LocationProtocol } from "../generated/server/demo/protocol/rpcs";
+import type { MM2S_AcquirePublicMap, PublicMapChannelSnapshot, S2MM_AcquirePublicMap, S2MM_RecordZoneCrossing } from "../generated/server/demo/protocol/messages";
 import type { PublicMapPolicy } from "../mapHost/MapAdmission";
+import { PartyDirectoryComponent } from "../party/PartyDirectoryComponent";
 import { GameErrCode } from "../game/protocol/GameErrCode";
 import {
   MapHostEndpointFromScene,
@@ -70,6 +71,10 @@ export class MapManagerComponent extends Component {
   private readonly publicPolicies = new Map<number, PublicMapPolicy>();
   private readonly publicQueues = new Map<number, Promise<unknown>>();
   private readonly publicEmptySince = new Map<bigint, number>();
+  private readonly recentCrossings = new Map<
+    bigint,
+    { mapConfigId: number; mapInstanceId: bigint; channelId: number; expiresAtMs: number }
+  >();
   private publicMaintenanceRunning = false;
   private readonly hosts = new Map<string, MapHostRecord>();
   private readonly creations = new Map<string, CreationRecord>();
@@ -415,8 +420,10 @@ export class MapManagerComponent extends Component {
   ConfigurePublicMaps(policies: readonly PublicMapPolicy[]): void {
     const ids = new Set<number>();
     for (const policy of policies) {
+      const softMax = policy.softMaxPlayers ?? policy.maxPlayers;
       if (!Number.isSafeInteger(policy.mapConfigId) || policy.mapConfigId <= 0
         || !Number.isSafeInteger(policy.maxPlayers) || policy.maxPlayers <= 0
+        || !Number.isSafeInteger(softMax) || softMax <= 0 || softMax > policy.maxPlayers
         || !Number.isSafeInteger(policy.minChannels) || policy.minChannels < 1
         || !Number.isSafeInteger(policy.idleTimeoutMs) || policy.idleTimeoutMs < 30_000
         || ids.has(policy.mapConfigId) || this.publicPolicies.has(policy.mapConfigId)) throw new Error("invalid or duplicate public map policy");
@@ -425,23 +432,156 @@ export class MapManagerComponent extends Component {
     for (const policy of policies) this.publicPolicies.set(policy.mapConfigId, { ...policy });
   }
 
-  /** 按模板串行选择及预留，避免并发满线时重复创建大量实例。 / Serializes selection and reservation per template to prevent channel creation stampedes. */
+  /** 查询某地图模板是否已配置公共分片策略。 / Reports whether a mapConfigId has a registered public-shard policy. */
+  HasPublicPolicy(mapConfigId: number): boolean {
+    return this.publicPolicies.has(mapConfigId);
+  }
+
+  /** 记录玩家最新落定分片（TTL 20s，用于连续跨界组队与服务端权威追击亲和性）。 / Records a player's recent shard arrival (20s TTL) for fast party and chase affinity. */
+  RecordZoneCrossing(request: S2MM_RecordZoneCrossing, now = Date.now()): void {
+    if (request.characterId <= 0n || request.mapConfigId <= 0 || request.mapInstanceId <= 0n) return;
+    if (this.recentCrossings.size >= 10_000) {
+      for (const [key, entry] of this.recentCrossings) {
+        if (entry.expiresAtMs <= now || this.recentCrossings.size >= 10_000) {
+          this.recentCrossings.delete(key);
+        }
+        if (this.recentCrossings.size < 9_500) break;
+      }
+    }
+    this.recentCrossings.set(request.characterId, {
+      mapConfigId: request.mapConfigId,
+      mapInstanceId: request.mapInstanceId,
+      channelId: request.channelId,
+      expiresAtMs: now + 20_000,
+    });
+  }
+
+  /** 按模板串行选择及预留（三级亲和性 + 软/硬双水位 + 幂等 reservationId），避免并发满线时重复创建大量实例。 / Serializes shard selection with 3-tier affinity, soft/hard caps, and idempotent reservation IDs. */
   AcquirePublicMap(request: S2MM_AcquirePublicMap): Promise<MM2S_AcquirePublicMap> {
     if (request.characterId <= 0n) throw new Error("character identity is required");
     return this.WithPublicMap(request.mapConfigId, async () => {
       const policy = this.RequirePublicPolicy(request.mapConfigId);
-      const channels = this.PublicCreations(request.mapConfigId).sort((a, b) =>
-        Number(b.mapInstanceId === request.preferredInstanceId) - Number(a.mapInstanceId === request.preferredInstanceId)
-        || a.channelId! - b.channelId!);
-      for (const channel of channels) {
-        const acquired = await this.ReserveChannel(channel, request);
+      const softCap = policy.softMaxPlayers ?? policy.maxPlayers;
+      const hardCap = policy.maxPlayers;
+      const reservationId = `res:${GlobalIdSystem.Instance.Next()}`;
+      const channels = this.PublicCreations(request.mapConfigId).sort((a, b) => a.channelId! - b.channelId!);
+      const byInstanceId = new Map(channels.map((channel) => [channel.mapInstanceId, channel]));
+
+      // Level 1 & 2: Explicit preference -> Real-time Party Affinity -> Server-authoritative Chase Affinity (allowed up to hardCap)
+      const affinityOrder: bigint[] = [];
+      const pushAffinity = (id: bigint | undefined) => {
+        if (id && id > 0n && !affinityOrder.includes(id)) affinityOrder.push(id);
+      };
+      pushAffinity(request.preferredInstanceId);
+      for (const id of await this.ResolvePartyAffinityInstances(request.characterId, request.mapConfigId, request.partyNamespace)) {
+        pushAffinity(id);
+      }
+      if (request.chaseTargetCharacterId && request.chaseTargetCharacterId > 0n) {
+        const recent = this.GetRecentCrossing(request.chaseTargetCharacterId, request.mapConfigId);
+        if (recent) pushAffinity(recent.mapInstanceId);
+      }
+
+      const tried = new Set<bigint>();
+      for (const instanceId of affinityOrder) {
+        const channel = byInstanceId.get(instanceId);
+        if (!channel) continue;
+        tried.add(instanceId);
+        const acquired = await this.ReserveChannel(channel, request, reservationId, hardCap);
         if (acquired) return acquired;
       }
-      const created = await this.CreatePublicChannel(policy);
-      const acquired = await this.ReserveChannel(created, request);
-      if (acquired) return acquired;
+
+      // Level 3a: Consolidate ordinary entrants into existing shards below softCap
+      for (const channel of channels) {
+        if (tried.has(channel.mapInstanceId)) continue;
+        const acquired = await this.ReserveChannel(channel, request, reservationId, softCap);
+        if (acquired) return acquired;
+      }
+
+      // Level 3b: Auto-split a fresh shard for this zone only
+      let splitError: unknown;
+      try {
+        const created = await this.CreatePublicChannel(policy);
+        const acquired = await this.ReserveChannel(created, request, reservationId, softCap);
+        if (acquired) return acquired;
+      } catch (error) {
+        if (
+          !(error instanceof RpcError) ||
+          (error.code !== GameErrCode.MapHostCapacity && error.code !== GameErrCode.MapHostUnavailable)
+        ) {
+          throw error;
+        }
+        splitError = error;
+      }
+
+      // Level 3c: Cluster at host capacity -> fall back to remaining [softCap..hardCap] headroom
+      if (softCap < hardCap) {
+        for (const channel of channels) {
+          if (tried.has(channel.mapInstanceId)) continue;
+          const acquired = await this.ReserveChannel(channel, request, reservationId, hardCap);
+          if (acquired) return acquired;
+        }
+      }
+      if (splitError) throw splitError;
       throw new RpcError(GameErrCode.PublicMapUnavailable, "public map capacity unavailable; retry admission");
     });
+  }
+
+  private GetRecentCrossing(characterId: bigint, mapConfigId: number, now = Date.now()) {
+    const entry = this.recentCrossings.get(characterId);
+    if (!entry) return undefined;
+    if (entry.expiresAtMs <= now) {
+      this.recentCrossings.delete(characterId);
+      return undefined;
+    }
+    return entry.mapConfigId === mapConfigId ? entry : undefined;
+  }
+
+  /** 通过同进程 PartyDirectory 获取队友 ID，再通过实时 crossing 缓存 + Location 权威路由解析分片（绝不依赖 15s 惰性心跳）。 / Resolves party-member shards from real-time crossings and authoritative Location routing. */
+  private async ResolvePartyAffinityInstances(
+    characterId: bigint,
+    mapConfigId: number,
+    partyNamespace?: string,
+  ): Promise<readonly bigint[]> {
+    let partyDirectory: PartyDirectoryComponent | undefined;
+    try {
+      partyDirectory = this.owner.GetComponent(PartyDirectoryComponent);
+    } catch {
+      return [];
+    }
+    const party = partyDirectory?.MemberIdsOf(characterId, partyNamespace);
+    if (!party) return [];
+    const orderedPeers = [
+      ...(party.leaderId !== characterId ? [party.leaderId] : []),
+      ...party.members.filter((id) => id !== characterId && id !== party.leaderId),
+    ];
+    const results: bigint[] = [];
+    const locationAvailable = this.owner.scenes.many("Location").length > 0;
+    for (const peerId of orderedPeers) {
+      const recent = this.GetRecentCrossing(peerId, mapConfigId);
+      if (recent) {
+        if (!results.includes(recent.mapInstanceId)) results.push(recent.mapInstanceId);
+        continue;
+      }
+      if (!locationAvailable) continue;
+      try {
+        const resolved = await this.owner.scenes.callOne("Location", LocationProtocol.Resolve, {
+          unitId: 0,
+          account: "",
+          characterId: peerId,
+        });
+        if (
+          resolved.found &&
+          resolved.location.mapId === mapConfigId &&
+          resolved.location.mapInstanceId > 0n &&
+          !results.includes(resolved.location.mapInstanceId)
+        ) {
+          results.push(resolved.location.mapInstanceId);
+        }
+      } catch {
+        // Best-effort affinity; fall back gracefully if Location is temporarily unavailable.
+      }
+    }
+    return results;
   }
 
   /** 返回宿主确认的分线快照；未知或失去租约的实例不会出现在目录中。 / Lists host-confirmed channels while excluding lost leases and unready instances. */
@@ -539,16 +679,29 @@ export class MapManagerComponent extends Component {
   }
 
   /** 只在目标宿主确认预留之后返回可用实例；通信结果不确定时不跨线重复分配。 / Returns an instance only after host admission; uncertain RPCs never trigger speculative fallback. */
-  private async ReserveChannel(creation: CreationRecord, request: S2MM_AcquirePublicMap): Promise<MM2S_AcquirePublicMap | undefined> {
+  private async ReserveChannel(
+    creation: CreationRecord,
+    request: S2MM_AcquirePublicMap,
+    reservationId: string,
+    maxOccupancy: number,
+  ): Promise<MM2S_AcquirePublicMap | undefined> {
     if (!creation.active) await this.createOnAssignedHost(creation);
     const host = this.requireActiveHost(creation.mapHostName);
-    const reserved = await this.owner.scenes.call(host.endpoint, PublicMapHostProtocol.Reserve,
-      { mapInstanceId: creation.mapInstanceId, characterId: request.characterId });
+    const reserved = await this.owner.scenes.call(host.endpoint, PublicMapHostProtocol.Reserve, {
+      mapInstanceId: creation.mapInstanceId,
+      characterId: request.characterId,
+      reservationId,
+      maxOccupancy,
+    });
     if (reserved.hostOccupied !== undefined) host.playerCount = reserved.hostOccupied;
     if (!reserved.accepted) return undefined;
     this.publicEmptySince.delete(creation.mapInstanceId);
-    return response(request.rpcId, { instance: this.creationResponse(undefined, creation).instance,
-      channelId: creation.channelId!, expiresAtMs: reserved.expiresAtMs });
+    return response(request.rpcId, {
+      instance: this.creationResponse(undefined, creation).instance,
+      channelId: creation.channelId!,
+      expiresAtMs: reserved.expiresAtMs,
+      reservationId,
+    });
   }
 
   /**

@@ -247,6 +247,7 @@ export class MonsterComponentSystem extends MonsterComponent {
   /** 玩家近战攻击一个怪物；伤害、距离和死亡都在同一地图入口完成。 / Resolves one player melee attack, including range, damage, and death on this map. */
   Attack(attacker: PlayerUnit, monsterId: number): M2C_AttackMonster {
     this.RequireMapUnit(attacker);
+    this.map?.RequireClientViewSynchronized?.(attacker);
     const monster = this.monsters.get(monsterId);
     if (!monster) throw new RpcError(GameErrCode.MonsterNotFound, `monster not found: ${monsterId}`);
     const monsterNative = monster.GetComponent(NativeUnitRef);
@@ -287,6 +288,7 @@ export class MonsterComponentSystem extends MonsterComponent {
    * the corpse after this player has already reached the required count.
    */
   InspectLootMonster(player: PlayerUnit, monsterId: number): M2C_InspectLootMonster {
+    this.map?.RequireClientViewSynchronized?.(player);
     const { container } = this.RequireLootContainer(player, monsterId);
     const eligibleDrops = this.SelectLootDrops(container, player, 0, true);
     this.DomainScene().logger.info("loot inspect resolved", {
@@ -319,6 +321,7 @@ export class MonsterComponentSystem extends MonsterComponent {
     dropId: number,
     lootAll: boolean,
   ): Promise<M2C_LootMonster> {
+    this.map?.RequireClientViewSynchronized?.(player);
     this.RequireMapUnit(player);
     if (!LOOT_OPERATION_ID_PATTERN.test(operationId)) {
       throw new RpcError(GameErrCode.LootNotAvailable, "invalid loot operation id");

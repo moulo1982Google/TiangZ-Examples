@@ -1,0 +1,121 @@
+{
+  "formatVersion": 1,
+  "customMaps": [
+    {
+      "id": 101,
+      "cloneFromMapConfigId": 100,
+      "spawnX": 0,
+      "spawnY": 1,
+      "spawnZ": -18,
+      "spawnYaw": 0
+    }
+  ],
+  "zones": [
+    {
+      "worldId": 1,
+      "mapConfigId": 1,
+      "worldOriginX": 0,
+      "worldOriginY": 0,
+      "worldOriginZ": 0,
+      "coreBounds": {
+        "minX": -74,
+        "maxX": 52,
+        "minZ": -74,
+        "maxZ": 73
+      },
+      "exitMarginMeters": 4,
+      "combatExitMarginMeters": 12,
+      "combatGraceHoldMs": 3000,
+      "combatGraceMaxMs": 8000,
+      "safetyBufferMeters": 6,
+      "transitionClearanceMeters": 10
+    },
+    {
+      "worldId": 1,
+      "mapConfigId": 2,
+      "worldOriginX": 104,
+      "worldOriginY": 0,
+      "worldOriginZ": 0,
+      "coreBounds": {
+        "minX": 52,
+        "maxX": 177,
+        "minZ": -74,
+        "maxZ": 73
+      },
+      "exitMarginMeters": 4,
+      "combatExitMarginMeters": 12,
+      "combatGraceHoldMs": 3000,
+      "combatGraceMaxMs": 8000,
+      "safetyBufferMeters": 6,
+      "transitionClearanceMeters": 10
+    },
+    {
+      "worldId": 2,
+      "mapConfigId": 100,
+      "worldOriginX": 0,
+      "worldOriginY": 0,
+      "worldOriginZ": 0,
+      "coreBounds": {
+        "minX": -30,
+        "maxX": 19,
+        "minZ": -30,
+        "maxZ": 30
+      },
+      "exitMarginMeters": 2,
+      "combatExitMarginMeters": 4,
+      "combatGraceHoldMs": 3000,
+      "combatGraceMaxMs": 8000,
+      "safetyBufferMeters": 4,
+      "transitionClearanceMeters": 0
+    },
+    {
+      "worldId": 2,
+      "mapConfigId": 101,
+      "worldOriginX": 38,
+      "worldOriginY": 0,
+      "worldOriginZ": 0,
+      "coreBounds": {
+        "minX": 19,
+        "maxX": 68,
+        "minZ": -30,
+        "maxZ": 30
+      },
+      "exitMarginMeters": 2,
+      "combatExitMarginMeters": 4,
+      "combatGraceHoldMs": 3000,
+      "combatGraceMaxMs": 8000,
+      "safetyBufferMeters": 4,
+      "transitionClearanceMeters": 0
+    }
+  ],
+  "publicMapPolicies": [
+    {
+      "mapConfigId": 1,
+      "softMaxPlayers": 2,
+      "maxPlayers": 4,
+      "minChannels": 1,
+      "idleTimeoutMs": 60000
+    },
+    {
+      "mapConfigId": 2,
+      "softMaxPlayers": 2,
+      "maxPlayers": 4,
+      "minChannels": 1,
+      "idleTimeoutMs": 60000
+    },
+    {
+      "mapConfigId": 100,
+      "softMaxPlayers": 2,
+      "maxPlayers": 4,
+      "minChannels": 1,
+      "idleTimeoutMs": 60000
+    },
+    {
+      "mapConfigId": 101,
+      "softMaxPlayers": 2,
+      "maxPlayers": 4,
+      "minChannels": 1,
+      "idleTimeoutMs": 60000
+    }
+  ]
+}

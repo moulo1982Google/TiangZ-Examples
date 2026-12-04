@@ -2,6 +2,7 @@ import {
   EntryScene,
   GlobalIdSystem,
   RpcError,
+  RuntimeDataPackRegistry,
   SystemErrCode,
   TimeSystem,
   TimerSystem,
@@ -10,6 +11,7 @@ import {
   rpc,
   type CustomMetricSnapshot,
   type RuntimeEntrySceneConfig,
+  type SceneConfig,
   type SceneMetricsSnapshot,
   type TimerId,
 } from "#tiangz/core";
@@ -20,8 +22,11 @@ import {
   type C2G_MapSnapshotReady,
   type C2G_LoginGate,
   type C2G_LogoutCharacter,
+  type C2G_SyncPartyShard,
   type G2C_LogoutCharacter,
+  type G2C_SyncPartyShard,
   type M2G_PlayerOffline,
+  type M2G_RequestSeamlessHandoff,
   type G2M_QueryPlayerOffline,
   type M2G_QueryPlayerOffline,
   type G2C_EnterMap,
@@ -76,6 +81,7 @@ import {
 import { DynamicMapProxy } from "../mapHost/DynamicMapProxy";
 import { PublicMapProxy } from "../mapHost/PublicMapProxy";
 import { MapContentProfileComponent } from "../map/MapContentProfileComponent";
+import { WORLD_TOPOLOGY_PACK_ID, WorldTopologyRegistry } from "../world/WorldZoneTopology";
 import type { C2G_EnterPublicMap, G2C_EnterPublicMap, C2G_ListPublicMaps, G2C_ListPublicMaps } from "../generated/server/demo/protocol/messages";
 import { STARTER_DUNGEON_MAP_CONFIG_ID } from "../dungeon/StarterDungeon";
 
@@ -108,6 +114,48 @@ export class GateScene extends EntryScene {
   // Downstream broadcast only needs the connection id; keep a direct index so hot batches do not dereference the long-lived route object.
   private readonly connectionIdsByUnitId = new Map<number, number>();
   private readonly disconnecting = new Set<number>();
+  private pendingDisconnectConnIds?: Set<number>;
+  private pendingDisconnectsByAccount?: Map<string, Set<number>>;
+  private seamlessBroadcastPausedUnitIds?: Set<number>;
+  private handoffEpochCounter = 1;
+
+  private PendingDisconnects(): Set<number> {
+    return (this.pendingDisconnectConnIds ??= new Set<number>());
+  }
+
+  private PendingDisconnectsByAccount(): Map<string, Set<number>> {
+    return (this.pendingDisconnectsByAccount ??= new Map<string, Set<number>>());
+  }
+
+  private TrackPendingDisconnect(account: string, connectionId: number): void {
+    this.PendingDisconnects().add(connectionId);
+    let set = this.PendingDisconnectsByAccount().get(account);
+    if (!set) {
+      set = new Set<number>();
+      this.PendingDisconnectsByAccount().set(account, set);
+    }
+    set.add(connectionId);
+  }
+
+  private ClearPendingDisconnect(account: string, connectionId: number): void {
+    this.PendingDisconnects().delete(connectionId);
+    const set = this.PendingDisconnectsByAccount().get(account);
+    if (set) {
+      set.delete(connectionId);
+      if (set.size === 0) this.PendingDisconnectsByAccount().delete(account);
+    }
+  }
+
+  private ClearAllPendingDisconnectsForAccount(account: string): void {
+    const set = this.PendingDisconnectsByAccount().get(account);
+    if (!set) return;
+    for (const connId of set) this.PendingDisconnects().delete(connId);
+    this.PendingDisconnectsByAccount().delete(account);
+  }
+
+  private SeamlessPausedUnits(): Set<number> {
+    return (this.seamlessBroadcastPausedUnitIds ??= new Set<number>());
+  }
   private readonly finalOfflinePending = new Set<string>();
   private readonly location: LocationProxy;
   private readonly dynamicMaps: DynamicMapProxy;
@@ -130,6 +178,36 @@ export class GateScene extends EntryScene {
     this.location = new LocationProxy(this.scenes);
     this.dynamicMaps = new DynamicMapProxy(this.scenes);
     this.publicMaps = new PublicMapProxy(this.scenes);
+    const resolvedTopology = WorldTopologyRegistry.LoadFromDataPack(
+      RuntimeDataPackRegistry.Instance.TryGet(WORLD_TOPOLOGY_PACK_ID),
+    );
+    if (resolvedTopology && resolvedTopology.customMaps.length > 0) {
+      const mapContent = this.TryGetComponent(MapContentProfileComponent) ?? this.AddComponent(MapContentProfileComponent);
+      for (const custom of resolvedTopology.customMaps) {
+        const template = mapContent.Resolve(custom.cloneFromMapConfigId);
+        if (!template) {
+          throw new Error(`world topology customMap ${custom.id} references missing template ${custom.cloneFromMapConfigId}`);
+        }
+        const cold = GameConfigs.MapConfig.TryGet(custom.cloneFromMapConfigId);
+        mapContent.Register(WORLD_TOPOLOGY_PACK_ID, [
+          {
+            id: custom.id,
+            entryPlayersPerTick: template.entryPlayersPerTick,
+            entryQueueCapacity: template.entryQueueCapacity,
+            aoi: template.aoi,
+            spatial: {
+              ...template.spatial,
+              ...(cold?.navigationVersion ? { navigationVersion: cold.navigationVersion } : {}),
+              spawnX: custom.spawnX ?? template.spatial.spawnX,
+              spawnY: custom.spawnY ?? template.spatial.spawnY,
+              spawnZ: custom.spawnZ ?? template.spatial.spawnZ,
+              spawnYaw: custom.spawnYaw ?? template.spatial.spawnYaw,
+            },
+          },
+        ]);
+      }
+      mapContent.Seal();
+    }
     if (this.scenes.many("MapHost").length === 0) {
       throw new Error("GateScene needs at least one known MapHostScene");
     }
@@ -173,23 +251,30 @@ export class GateScene extends EntryScene {
     }
   }
 
-  /** 物理连接断开只销毁Session并进入重连宽限，不立即移除Map中的Unit。 / Transport loss disposes only the Session and starts reconnect grace without removing the Map Unit. */
+  /** 物理连接断开只销毁Session并进入重连宽限，不立即移除Map中的Unit；锁外登记防 timeoutMs:0 丢断线。 / Records physical disconnect before lock acquisition so timeoutMs:0 never drops disconnect during in-flight handoffs. */
   protected override onDisconnect(connectionId: number): void | Promise<void> {
     this.disconnecting.delete(connectionId);
     this.actorLocations.unbindConnection(connectionId);
 
     const route = this.routesByConnection.get(connectionId);
     if (!route) return;
-    return this.Locks.RunExclusive(
-      GATE_PLAYER_LOCK,
-      route.account,
-      () => this.DetachConnection(route, connectionId),
-      { timeoutMs: 0 },
-    );
+    this.TrackPendingDisconnect(route.account, connectionId);
+    return Promise.resolve(
+      this.Locks.RunExclusive(
+        GATE_PLAYER_LOCK,
+        route.account,
+        () => this.DetachConnection(route, connectionId),
+        { timeoutMs: 0 },
+      ),
+    ).catch(() => {
+      // 玩家事务锁正在执行热切/切图时由事务 finally 中的 DrainPendingDisconnect 确定性收敛。
+      // When GATE_PLAYER_LOCK is busy, the active transaction's finally drains pendingDisconnectConnIds deterministically.
+    });
   }
 
   /** 在玩家锁内分离物理连接，旧连接的迟到断线不能覆盖新连接。 / Detaches a physical connection under the player lock so a stale close cannot overwrite a replacement. */
   private DetachConnection(route: GatePlayerRoute, connectionId: number): void {
+    this.ClearPendingDisconnect(route.account, connectionId);
     if (this.routesByConnection.get(connectionId) === route) {
       this.routesByConnection.delete(connectionId);
     }
@@ -197,6 +282,7 @@ export class GateScene extends EntryScene {
     const unitId = route.map?.unitId;
     if (unitId !== undefined && this.connectionIdsByUnitId.get(unitId) === connectionId) {
       this.connectionIdsByUnitId.delete(unitId);
+      this.SeamlessPausedUnits().delete(unitId);
     }
 
     this.logger.info(route.state === "removing" ? "offline recovery connection detached" : "client connection entered reconnect grace", {
@@ -337,7 +423,15 @@ export class GateScene extends EntryScene {
     }
 
     this.routesByConnection.set(connectionId, route);
-    session.BindLogin(request.account, request.token, route);
+    route.supportsSeamlessHandoff = Boolean(request.supportsSeamlessHandoff);
+    session.BindLogin(
+      request.account,
+      request.token,
+      route,
+      Boolean(request.supportsSeamlessHandoff),
+      tokenClaims.lastMapId ?? 0,
+      tokenClaims.lastMapInstanceId ?? 0n,
+    );
     this.BindConnectionRoute(route, connectionId);
 
     if (
@@ -364,6 +458,8 @@ export class GateScene extends EntryScene {
     previousConnectionId: number,
     newConnectionId: number,
   ): void {
+    this.ClearPendingDisconnect(route.account, previousConnectionId);
+    if (route.map) this.SeamlessPausedUnits().delete(route.map.unitId);
     if (this.routesByConnection.get(previousConnectionId) === route) {
       this.routesByConnection.delete(previousConnectionId);
     }
@@ -419,6 +515,7 @@ export class GateScene extends EntryScene {
     const delivery = requireClientFrameDelivery(message.deliveryClass);
     const connectionIds: number[] = [];
     for (const unitId of message.targetUnitIds) {
+      if (this.SeamlessPausedUnits().has(unitId)) continue;
       const connectionId = this.connectionIdsByUnitId.get(unitId);
       if (connectionId !== undefined) connectionIds.push(connectionId);
     }
@@ -443,6 +540,7 @@ export class GateScene extends EntryScene {
     for (const batch of message.batches) {
       const connectionIds: number[] = [];
       for (const unitId of batch.targetUnitIds) {
+        if (this.SeamlessPausedUnits().has(unitId)) continue;
         const connectionId = this.connectionIdsByUnitId.get(unitId);
         if (connectionId !== undefined) connectionIds.push(connectionId);
       }
@@ -452,6 +550,19 @@ export class GateScene extends EntryScene {
         delivery,
       );
     }
+  }
+
+  /** 接收源 MapHost 发来的单向无缝跨区建议；Gate 作为唯一事务总控抢锁执行，绝不反转锁序。 / Receives one-way seamless handoff hints from source MapHost while Gate remains sole transaction coordinator. */
+  @message(GateMessages.RequestSeamlessHandoff)
+  protected RequestSeamlessHandoff(request: M2G_RequestSeamlessHandoff): void {
+    void this.HandleSeamlessHandoffRequest(request).catch((error) => {
+      this.logger.warn("seamless zone handoff deferred or aborted", {
+        unitId: request.unitId,
+        characterId: request.characterId.toString(),
+        targetZoneMapId: request.targetZoneMapId,
+        error,
+      });
+    });
   }
 
   @message(GateMessages.KickPlayers)
@@ -587,13 +698,38 @@ export class GateScene extends EntryScene {
         if (located.found && located.location.mapId === request.mapConfigId) preferred = located.location.mapInstanceId;
       }
       const admission = await this.publicMaps.Acquire(request.mapConfigId, route.characterId, preferred);
-      this.AssertCurrentRoute(session, route);
-      const enterMap = await this.EnterMapCore(session, { mapId: request.mapConfigId,
-        mapInstanceId: admission.instance.mapInstanceId }, undefined, EntrySyncMode.Full, admission.instance.mapInstanceId);
-      if (enterMap.mapInstanceId !== admission.instance.mapInstanceId) {
-        throw new RpcError(GameErrCode.PublicMapUnavailable, "reconnect recovered another map; refresh before selecting a channel");
+      let releaseReservationNeeded = Boolean(admission.reservationId);
+      try {
+        this.AssertCurrentRoute(session, route);
+        const enterMap = await this.EnterMapCore(
+          session,
+          { mapId: request.mapConfigId, mapInstanceId: admission.instance.mapInstanceId },
+          undefined,
+          EntrySyncMode.Full,
+          admission.instance.mapInstanceId,
+          admission.channelId,
+        );
+        if (enterMap.mapInstanceId !== admission.instance.mapInstanceId) {
+          throw new RpcError(GameErrCode.PublicMapUnavailable, "reconnect recovered another map; refresh before selecting a channel");
+        }
+        releaseReservationNeeded = false;
+        this.publicMaps.RecordZoneCrossing(
+          route.characterId,
+          enterMap.mapId,
+          enterMap.mapInstanceId,
+          admission.channelId,
+        );
+        return { rpcId: request.rpcId, enterMap, channelId: admission.channelId };
+      } finally {
+        if (releaseReservationNeeded && admission.reservationId) {
+          void this.publicMaps.ReleaseReservation(
+            SceneConfigFromMapHostEndpoint(admission.instance.mapHost),
+            admission.instance.mapInstanceId,
+            route.characterId,
+            admission.reservationId,
+          ).catch(() => undefined);
+        }
       }
-      return { rpcId: request.rpcId, enterMap, channelId: admission.channelId };
     });
   }
 
@@ -624,6 +760,65 @@ export class GateScene extends EntryScene {
     );
   }
 
+  /** 非战斗态原地无感切换至队长所在同区域分片。 / Seamlessly switches an out-of-combat player in-place to their party leader's shard in the same zone. */
+  async SyncPartyShard(
+    session: GateSession,
+    request: C2G_SyncPartyShard,
+  ): Promise<G2C_SyncPartyShard> {
+    return this.RunPlayerTransaction(session, async () => {
+      const route = this.RequireCurrentRoute(session);
+      const source = route.map;
+      if (!source || route.actorState === "moving") {
+        throw new RpcError(GameErrCode.MapNotFound, "active map route is required to sync party shard");
+      }
+      if (!route.supportsSeamlessHandoff) {
+        throw new RpcError(GameErrCode.GateSessionRequired, "client does not support seamless shard sync");
+      }
+      const admission = await this.publicMaps.Acquire(source.mapId, route.characterId, {
+        partyNamespace: request.partyNamespace || "org.tiangz.mmorpg",
+      });
+      const releaseAdmission = () => {
+        if (admission.reservationId) {
+          void this.publicMaps.ReleaseReservation(
+            SceneConfigFromMapHostEndpoint(admission.instance.mapHost),
+            admission.instance.mapInstanceId,
+            route.characterId,
+            admission.reservationId,
+          ).catch(() => undefined);
+        }
+      };
+      try {
+        this.AssertCurrentRoute(session, route);
+      } catch (error) {
+        releaseAdmission();
+        throw error;
+      }
+      if (admission.instance.mapInstanceId === source.mapInstanceId) {
+        releaseAdmission();
+        return {
+          rpcId: request.rpcId,
+          switched: false,
+          mapInstanceId: source.mapInstanceId,
+          channelId: admission.channelId,
+        };
+      }
+      const outcome = await this.ExecuteSeamlessTransfer(route, {
+        targetMapInstanceId: admission.instance.mapInstanceId,
+        targetMapConfigId: admission.instance.mapConfigId,
+        targetMapHost: SceneConfigFromMapHostEndpoint(admission.instance.mapHost),
+        channelId: admission.channelId,
+        reservationId: admission.reservationId ?? "",
+        inPlaceShardSwitch: true,
+      });
+      return {
+        rpcId: request.rpcId,
+        switched: outcome.switched,
+        mapInstanceId: outcome.mapInstanceId,
+        channelId: outcome.channelId,
+      };
+    });
+  }
+
   /**
    * 校验客户端确认对应当前Unit，再让权威MapHost发送初始视野；Gate不缓存或解析实体快照。
    * 该确认只能在EnterMap响应后调用，因而Unit到连接的路由已经完成绑定。
@@ -641,12 +836,38 @@ export class GateScene extends EntryScene {
       if (!map || map.unitId !== request.unitId || route.actorState === "moving") {
         throw new RpcError(GameErrCode.MapNotFound, "initial snapshot route is not ready");
       }
-      const response = await this.scenes.call<G2M_InitialSnapshot, M2G_InitialSnapshot>(
-        map.mapHost,
-        MapProtocol.InitialSnapshot,
-        { account: route.account, characterId: route.characterId, unitId: map.unitId },
-        { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
-      );
+      if (
+        request.expectedMapInstanceId !== undefined &&
+        request.expectedMapInstanceId > 0n &&
+        map.mapInstanceId !== request.expectedMapInstanceId
+      ) {
+        throw new RpcError(GameErrCode.MapNotFound, "initial snapshot map instance mismatch");
+      }
+      const wasSeamlessPaused = this.SeamlessPausedUnits().delete(map.unitId);
+      let response: M2G_InitialSnapshot;
+      try {
+        response = await this.scenes.call<G2M_InitialSnapshot, M2G_InitialSnapshot>(
+          map.mapHost,
+          MapProtocol.InitialSnapshot,
+          {
+            account: route.account,
+            characterId: route.characterId,
+            unitId: map.unitId,
+            expectedMapInstanceId: map.mapInstanceId,
+            seamless: wasSeamlessPaused,
+          },
+          { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
+        );
+      } catch (error) {
+        if (
+          wasSeamlessPaused &&
+          route.map?.unitId === map.unitId &&
+          route.map?.mapInstanceId === map.mapInstanceId
+        ) {
+          this.SeamlessPausedUnits().add(map.unitId);
+        }
+        throw error;
+      }
       this.AssertCurrentRoute(session, route);
       return {
         rpcId: request.rpcId,
@@ -674,6 +895,7 @@ export class GateScene extends EntryScene {
     spawnOverride: ServerSpawnOverride | undefined,
     entrySyncMode: EntrySyncModeValue,
     admittedRecoveryInstanceId?: bigint,
+    admittedChannelId?: number,
   ): Promise<G2C_EnterMap> {
     const route = this.RequireCurrentRoute(session);
     if (route.actorState === "moving") {
@@ -712,6 +934,21 @@ export class GateScene extends EntryScene {
         });
         this.routesByUnitId.set(owned.unitId, route);
         this.BindConnectionRoute(route, session.ConnectionId);
+        // 跨 Gate/无本地路由重连时，若角色仍在同模板或同 World 存活动态分片，直接接回该分片而非强切回静态默认图。
+        if (!request.mapInstanceId) {
+          const topology = WorldTopologyRegistry.Get();
+          const ownedZone = topology?.GetZone(owned.mapId);
+          const requestedZone = topology?.GetZone(defaultMapId);
+          const shouldResumeLiveShard = owned.mapId === defaultMapId || Boolean(
+            ownedZone &&
+            requestedZone &&
+            ownedZone.worldId === requestedZone.worldId &&
+            (session.lastMapId === owned.mapId || !request.mapId),
+          );
+          if (shouldResumeLiveShard) {
+            targetMapInstanceId = owned.mapInstanceId;
+          }
+        }
         if (resolved.location.mapInstanceId === targetMapInstanceId) {
           const resumed = await this.ResumeOrRecoverMapHost(session, route);
           if (resumed.response) return resumed.response;
@@ -737,40 +974,118 @@ export class GateScene extends EntryScene {
     if (route.map) {
       return await this.TransferToMap(session, route, targetMapInstanceId);
     }
-    const target = await this.location.ResolveMapInstance({ mapInstanceId: targetMapInstanceId });
-    if (!target.found) {
-      if (safeFallback) this.dynamicFallbackMetrics.failed += 1;
-      throw new RpcError(GameErrCode.MapNotFound, `map instance not found: ${targetMapInstanceId}`);
+    // 动态大世界分片首登与重登恢复：同 World 下（含首次进图或客户端传默认起始图）优先经 Acquire 拿到合法预留席位，失败时释放预留；静态图或 MapManager 恢复期自动回退。
+    // Seamless-world first entry & re-login recovery: when entering a configured World zone, always Acquire a valid reservation first (falling back to static on PublicMapUnavailable).
+    let acquiredRecoveryReservation:
+      | { readonly mapHost: SceneConfig; readonly mapInstanceId: bigint; readonly reservationId: string; readonly channelId: number }
+      | undefined;
+    if (!request.mapInstanceId && !safeFallback) {
+      const topology = WorldTopologyRegistry.Get();
+      const savedZone = session.lastMapId > 0 ? topology?.GetZone(session.lastMapId) : undefined;
+      const requestedZone = topology?.GetZone(defaultMapId);
+      const shouldRecoverSavedZone = Boolean(
+        savedZone &&
+        (!request.mapId || request.mapId === session.lastMapId || requestedZone?.worldId === savedZone.worldId),
+      );
+      const targetSeamlessZoneMapId = shouldRecoverSavedZone
+        ? session.lastMapId
+        : (requestedZone ? defaultMapId : 0);
+      if (targetSeamlessZoneMapId > 0) {
+        if (this.scenes.many("MapManager").length > 0) {
+          try {
+            const acquired = await this.publicMaps.Acquire(targetSeamlessZoneMapId, route.characterId, {
+              preferredInstanceId: shouldRecoverSavedZone ? session.lastMapInstanceId : undefined,
+            });
+            try {
+              this.AssertCurrentRoute(session, route);
+            } catch (error) {
+              if (acquired.reservationId) {
+                void this.publicMaps.ReleaseReservation(
+                  SceneConfigFromMapHostEndpoint(acquired.instance.mapHost),
+                  acquired.instance.mapInstanceId,
+                  route.characterId,
+                  acquired.reservationId,
+                ).catch(() => undefined);
+              }
+              throw error;
+            }
+            targetMapInstanceId = acquired.instance.mapInstanceId;
+            acquiredRecoveryReservation = {
+              mapHost: SceneConfigFromMapHostEndpoint(acquired.instance.mapHost),
+              mapInstanceId: acquired.instance.mapInstanceId,
+              reservationId: acquired.reservationId ?? "",
+              channelId: acquired.channelId,
+            };
+          } catch (error) {
+            if (error instanceof RpcError && error.code === GameErrCode.PublicMapUnavailable) {
+              // Static zone without public shard policy (or MapManager recovering); enter static zone instance.
+              targetMapInstanceId = BigInt(targetSeamlessZoneMapId);
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          targetMapInstanceId = BigInt(targetSeamlessZoneMapId);
+        }
+      }
     }
-    const mapHostScene = SceneConfigFromMapInstance(target.instance);
+    let recoveryReservationPending = Boolean(acquiredRecoveryReservation?.reservationId);
+    let mapHostScene: SceneConfig;
     let mapResponse: M2G_EnterMap;
     try {
-      mapResponse = await this.scenes.call<G2M_EnterMap, M2G_EnterMap>(
-        mapHostScene,
-        MapProtocol.EnterMap,
-        {
-          account: session.account,
-          token: session.token,
-          gateName: this.self.name,
-          gateEpoch: 1n,
-          characterId: session.characterId,
-          playerConfigId: session.playerConfigId,
-          displayName: route.displayName,
-          mapInstanceId: target.instance.mapInstanceId,
-          hasInitialSpawnOverride: spawnOverride !== undefined,
-          initialSpawnX: spawnOverride?.x ?? 0,
-          initialSpawnY: spawnOverride?.y ?? 0,
-          initialSpawnZ: spawnOverride?.z ?? 0,
-          initialSpawnYaw: spawnOverride?.yaw ?? 0,
-          entrySyncMode,
-        },
-        { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
-      );
-    } catch (error) {
-      if (safeFallback) this.dynamicFallbackMetrics.failed += 1;
-      throw error;
+      const target = await this.location.ResolveMapInstance({ mapInstanceId: targetMapInstanceId });
+      this.AssertCurrentRoute(session, route);
+      if (!target.found) {
+        if (safeFallback) this.dynamicFallbackMetrics.failed += 1;
+        throw new RpcError(GameErrCode.MapNotFound, `map instance not found: ${targetMapInstanceId}`);
+      }
+      mapHostScene = SceneConfigFromMapInstance(target.instance);
+      try {
+        mapResponse = await this.scenes.call<G2M_EnterMap, M2G_EnterMap>(
+          mapHostScene,
+          MapProtocol.EnterMap,
+          {
+            account: session.account,
+            token: session.token,
+            gateName: this.self.name,
+            gateEpoch: 1n,
+            characterId: session.characterId,
+            playerConfigId: session.playerConfigId,
+            displayName: route.displayName,
+            mapInstanceId: target.instance.mapInstanceId,
+            hasInitialSpawnOverride: spawnOverride !== undefined,
+            initialSpawnX: spawnOverride?.x ?? 0,
+            initialSpawnY: spawnOverride?.y ?? 0,
+            initialSpawnZ: spawnOverride?.z ?? 0,
+            initialSpawnYaw: spawnOverride?.yaw ?? 0,
+            entrySyncMode,
+          },
+          { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
+        );
+      } catch (error) {
+        if (safeFallback) this.dynamicFallbackMetrics.failed += 1;
+        throw error;
+      }
+      recoveryReservationPending = false;
+    } finally {
+      if (recoveryReservationPending && acquiredRecoveryReservation?.reservationId) {
+        void this.publicMaps.ReleaseReservation(
+          acquiredRecoveryReservation.mapHost,
+          acquiredRecoveryReservation.mapInstanceId,
+          route.characterId,
+          acquiredRecoveryReservation.reservationId,
+        ).catch(() => undefined);
+      }
     }
     this.AssertCurrentRoute(session, route);
+    if (acquiredRecoveryReservation) {
+      this.publicMaps.RecordZoneCrossing(
+        route.characterId,
+        mapResponse.mapId,
+        mapResponse.mapInstanceId,
+        acquiredRecoveryReservation.channelId,
+      );
+    }
 
     route.BindMap({
       mapService: mapHostScene.name,
@@ -800,7 +1115,11 @@ export class GateScene extends EntryScene {
         mapInstanceId: mapResponse.mapInstanceId.toString(),
       });
     }
-    return this.ToClientEnterMap(mapHostScene.name, mapResponse);
+    return this.ToClientEnterMap(
+      mapHostScene.name,
+      mapResponse,
+      admittedChannelId ?? acquiredRecoveryReservation?.channelId ?? mapResponse.channelId,
+    );
   }
 
   /**
@@ -851,7 +1170,9 @@ export class GateScene extends EntryScene {
         revision: resolved.location.revision,
         gateEpoch: resolved.location.gateEpoch,
       });
-      this.BindConnectionRoute(route, connectionId);
+      if (!this.PendingDisconnects().has(connectionId) && route.connectionId === connectionId && route.state === "online") {
+        this.BindConnectionRoute(route, connectionId);
+      }
       source = route.map!;
       const response = await this.scenes.callActor<G2M_TransferPlayer, M2G_TransferPlayer>(
         {
@@ -869,7 +1190,6 @@ export class GateScene extends EntryScene {
         },
         { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
       );
-      this.AssertCurrentRoute(session, route);
       route.BindMap({
         mapService: response.mapHostName,
         mapHost: SceneConfigFromMapHostEndpoint(response.mapHost),
@@ -880,15 +1200,19 @@ export class GateScene extends EntryScene {
         revision: response.locationRevision,
         gateEpoch: source.gateEpoch,
       });
-      this.BindConnectionRoute(route, connectionId);
-      this.sendClient(connectionId, ClientMessages.MapReady, {
-        account: response.account,
-        mapId: response.mapId,
-        unitId: response.unitId,
-        x: response.x,
-        y: response.y,
-        z: response.z,
-      });
+      this.SeamlessPausedUnits().delete(response.unitId);
+      this.AssertCurrentRoute(session, route);
+      if (!this.PendingDisconnects().has(connectionId) && route.connectionId === connectionId && route.state === "online") {
+        this.BindConnectionRoute(route, connectionId);
+        this.sendClient(connectionId, ClientMessages.MapReady, {
+          account: response.account,
+          mapId: response.mapId,
+          unitId: response.unitId,
+          x: response.x,
+          y: response.y,
+          z: response.z,
+        });
+      }
       this.finishActorTransfer(connectionId);
       return {
         account: response.account,
@@ -909,6 +1233,7 @@ export class GateScene extends EntryScene {
         numerics: response.numerics,
         starterDungeonCooldownEndAtMs: response.starterDungeonCooldownEndAtMs,
         mapInstanceId: response.mapInstanceId,
+        ...this.ClientWorldMetadata(response.mapId, response.channelId, response.serverTick),
         ...this.ClientSpatialMetadata(response.mapId),
       };
     } catch (error) {
@@ -975,6 +1300,7 @@ export class GateScene extends EntryScene {
     this.AssertCurrentRoute(session, route);
 
     session.needsSecondEnter = false;
+    this.SeamlessPausedUnits().delete(location.unitId);
     this.BindConnectionRoute(route, session.ConnectionId);
     const ready: G2C_MapReady = {
       account: response.account,
@@ -1010,6 +1336,7 @@ export class GateScene extends EntryScene {
       numerics: response.numerics,
       starterDungeonCooldownEndAtMs: response.starterDungeonCooldownEndAtMs,
       mapInstanceId: location.mapInstanceId,
+      ...this.ClientWorldMetadata(response.mapId, response.channelId, response.serverTick),
       ...this.ClientSpatialMetadata(response.mapId),
     };
   }
@@ -1078,6 +1405,7 @@ export class GateScene extends EntryScene {
   private ClearStaleMapRoute(route: GatePlayerRoute, connectionId: number): void {
     const previous = route.ClearMap();
     if (!previous) return;
+    this.SeamlessPausedUnits().delete(previous.unitId);
     if (this.routesByUnitId.get(previous.unitId) === route) {
       this.routesByUnitId.delete(previous.unitId);
     }
@@ -1175,24 +1503,28 @@ export class GateScene extends EntryScene {
       GATE_PLAYER_LOCK,
       route.account,
       async () => {
-        if (this.routesByAccount.get(route.account) !== route) return;
-        const now = TimeSystem.Instance.FrameTime;
-        const stillExpired = reason === "client-heartbeat-timeout"
-          ? route.IsReceiveTimedOut(now, GATE_CLIENT_TIMEOUT_MS)
-          : route.IsReconnectExpired(now, GATE_RECONNECT_GRACE_MS);
-        if (route.state === "removing") {
-          if (Date.now() < route.nextOfflineRetryAtMs ||
-              (route.connectionId !== undefined && now - route.lastReceiveTimeMs < GATE_CLIENT_TIMEOUT_MS)) return;
-        } else {
-          if (!stillExpired || !route.BeginRemoving()) return;
+        try {
+          if (this.routesByAccount.get(route.account) !== route) return;
+          const now = TimeSystem.Instance.FrameTime;
+          const stillExpired = reason === "client-heartbeat-timeout"
+            ? route.IsReceiveTimedOut(now, GATE_CLIENT_TIMEOUT_MS)
+            : route.IsReconnectExpired(now, GATE_RECONNECT_GRACE_MS);
+          if (route.state === "removing") {
+            if (Date.now() < route.nextOfflineRetryAtMs ||
+                (route.connectionId !== undefined && now - route.lastReceiveTimeMs < GATE_CLIENT_TIMEOUT_MS)) return;
+          } else {
+            if (!stillExpired || !route.BeginRemoving()) return;
+          }
+          const connectionId = route.connectionId;
+          if (connectionId !== undefined) this.actorLocations.unbindConnection(connectionId);
+          if (connectionId !== undefined && !this.disconnecting.has(connectionId)) {
+            this.disconnecting.add(connectionId);
+            this.disconnectClient(connectionId);
+          }
+          await this.FinalOffline(route, reason);
+        } finally {
+          this.DrainPendingDisconnect(this.routesByAccount.get(route.account), route.account);
         }
-        const connectionId = route.connectionId;
-        if (connectionId !== undefined) this.actorLocations.unbindConnection(connectionId);
-        if (connectionId !== undefined && !this.disconnecting.has(connectionId)) {
-          this.disconnecting.add(connectionId);
-          this.disconnectClient(connectionId);
-        }
-        await this.FinalOffline(route, reason);
       },
       { timeoutMs: 0 },
     ).catch((error) => {
@@ -1279,12 +1611,272 @@ export class GateScene extends EntryScene {
         new RpcError(GameErrCode.GateSessionRequired, "please login gate first"),
       );
     }
+    const account = session.account;
     return this.Locks.RunExclusive(
       GATE_PLAYER_LOCK,
-      session.account,
-      callback,
+      account,
+      async () => {
+        try {
+          return await callback();
+        } finally {
+          this.DrainPendingDisconnect(this.routesByAccount.get(account), account);
+        }
+      },
       { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
     );
+  }
+
+  /** 在玩家事务释放锁前收敛等待期间发生的物理断线，防止 onDisconnect(timeoutMs:0) 丢失或泄漏连接号。 / Drains all deferred physical disconnects for the account before releasing GATE_PLAYER_LOCK. */
+  private DrainPendingDisconnect(route: GatePlayerRoute | undefined, account?: string): void {
+    const targetAccount = route?.account ?? account;
+    if (!targetAccount) return;
+    const pending = this.PendingDisconnectsByAccount().get(targetAccount);
+    if (!pending || pending.size === 0) return;
+    for (const connId of [...pending]) {
+      if (route) this.DetachConnection(route, connId);
+      else this.ClearPendingDisconnect(targetAccount, connId);
+    }
+  }
+
+  private async HandleSeamlessHandoffRequest(request: M2G_RequestSeamlessHandoff): Promise<void> {
+    const route = this.routesByUnitId.get(request.unitId);
+    if (!route || route.characterId !== request.characterId) return;
+    await this.Locks.RunExclusive(
+      GATE_PLAYER_LOCK,
+      route.account,
+      async () => {
+        try {
+          if (
+            !route.supportsSeamlessHandoff ||
+            route.state !== "online" ||
+            route.connectionId === undefined ||
+            this.PendingDisconnects().has(route.connectionId) ||
+            route.actorState !== "active" ||
+            !route.map ||
+            route.map.mapInstanceId !== request.sourceMapInstanceId ||
+            route.map.actorInstanceId !== request.sourceActorInstanceId ||
+            route.map.gateEpoch !== request.gateEpoch
+          ) {
+            return;
+          }
+
+          let targetMapInstanceId = BigInt(request.targetZoneMapId);
+          let targetMapHost: SceneConfig | undefined;
+          let channelId = 0;
+          let reservationId = "";
+          if (this.scenes.many("MapManager").length > 0) {
+            try {
+              const acquired = await this.publicMaps.Acquire(request.targetZoneMapId, route.characterId, {
+                chaseTargetCharacterId: request.chaseTargetCharacterId,
+                partyNamespace: request.partyNamespace || "org.tiangz.mmorpg",
+              });
+              targetMapInstanceId = acquired.instance.mapInstanceId;
+              targetMapHost = SceneConfigFromMapHostEndpoint(acquired.instance.mapHost);
+              channelId = acquired.channelId;
+              reservationId = acquired.reservationId ?? "";
+            } catch (error) {
+              // 若目标 Zone 未配置 PublicMap 分片策略，则平滑回退静态实例；若是容量/租约不足则向上抛出进入源图冷却。
+              if (!(error instanceof RpcError) || error.code !== GameErrCode.PublicMapUnavailable) {
+                throw error;
+              }
+            }
+          }
+
+          await this.ExecuteSeamlessTransfer(route, {
+            targetMapInstanceId,
+            targetMapConfigId: request.targetZoneMapId,
+            targetMapHost,
+            channelId,
+            reservationId,
+            inPlaceShardSwitch: false,
+          });
+        } finally {
+          this.DrainPendingDisconnect(route);
+        }
+      },
+      { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
+    );
+  }
+
+  private async ExecuteSeamlessTransfer(
+    route: GatePlayerRoute,
+    target: {
+      readonly targetMapInstanceId: bigint;
+      readonly targetMapConfigId: number;
+      readonly targetMapHost?: SceneConfig;
+      readonly channelId: number;
+      readonly reservationId: string;
+      readonly inPlaceShardSwitch: boolean;
+    },
+  ): Promise<{ readonly switched: boolean; readonly mapInstanceId: bigint; readonly channelId: number }> {
+    const releaseReservation = () => {
+      if (target.reservationId && target.targetMapHost) {
+        void this.publicMaps.ReleaseReservation(
+          target.targetMapHost,
+          target.targetMapInstanceId,
+          route.characterId,
+          target.reservationId,
+        ).catch(() => undefined);
+      }
+    };
+
+    const connectionId = route.connectionId;
+    if (
+      route.state !== "online" ||
+      connectionId === undefined ||
+      this.PendingDisconnects().has(connectionId) ||
+      !route.map
+    ) {
+      releaseReservation();
+      return { switched: false, mapInstanceId: route.map?.mapInstanceId ?? 0n, channelId: 0 };
+    }
+    let source = route.map;
+    if (source.mapInstanceId === target.targetMapInstanceId) {
+      releaseReservation();
+      return { switched: false, mapInstanceId: source.mapInstanceId, channelId: target.channelId };
+    }
+    if (!route.BeginActorMove()) {
+      releaseReservation();
+      throw new RpcError(SystemErrCode.ActorTransferring, "player is already transferring");
+    }
+
+    this.beginActorTransfer(connectionId);
+    this.SeamlessPausedUnits().add(source.unitId);
+    try {
+      const resolved = await this.location.Resolve({
+        unitId: source.unitId,
+        account: "",
+        characterId: route.characterId,
+      });
+      if (!resolved.found || resolved.location.gateName !== this.self.name || resolved.location.state !== "active") {
+        throw new RpcError(SystemErrCode.ActorTransferring, "player location is unavailable for seamless handoff");
+      }
+      route.RefreshMovingMap({
+        mapService: resolved.location.mapHostName,
+        mapHost: SceneConfigFromMapHostEndpoint(resolved.location.mapHost),
+        mapId: resolved.location.mapId,
+        mapInstanceId: resolved.location.mapInstanceId,
+        unitId: resolved.location.unitId,
+        actorInstanceId: resolved.location.actorInstanceId,
+        revision: resolved.location.revision,
+        gateEpoch: resolved.location.gateEpoch,
+      });
+      if (route.connectionId === connectionId && route.state === "online" && !this.PendingDisconnects().has(connectionId)) {
+        this.BindConnectionRoute(route, connectionId);
+      }
+      source = route.map!;
+
+      const response = await this.scenes.callActor<G2M_TransferPlayer, M2G_TransferPlayer>(
+        {
+          scene: source.mapHost,
+          instanceId: source.actorInstanceId,
+          fenceToken: source.gateEpoch,
+        },
+        MapProtocol.TransferPlayer,
+        {
+          account: route.account,
+          characterId: route.characterId,
+          gateName: this.self.name,
+          targetMapInstanceId: target.targetMapInstanceId,
+          expectedLocationRevision: source.revision,
+          seamless: true,
+          targetZoneMapId: target.targetMapConfigId,
+          reservationId: target.reservationId || undefined,
+          inPlaceShardSwitch: target.inPlaceShardSwitch,
+        },
+        { timeoutMs: MAP_ENTRY_ADMISSION_TIMEOUT_MS },
+      );
+
+      // Location 与 Dst 已权威提交：必须无条件先绑定新路由，即使连接已断开也绝不回滚到已销毁的 Src。
+      // Location & Dst have committed: unconditionally bind Dst first even if the socket disconnected mid-flight.
+      route.BindMap({
+        mapService: response.mapHostName,
+        mapHost: SceneConfigFromMapHostEndpoint(response.mapHost),
+        mapId: response.mapId,
+        mapInstanceId: response.mapInstanceId,
+        unitId: response.unitId,
+        actorInstanceId: response.actorInstanceId,
+        revision: response.locationRevision,
+        gateEpoch: source.gateEpoch,
+      });
+      const resolvedChannelId = response.channelId ?? target.channelId;
+      this.publicMaps.RecordZoneCrossing(
+        route.characterId,
+        response.mapId,
+        response.mapInstanceId,
+        resolvedChannelId,
+      );
+
+      const connectionAlive =
+        route.connectionId === connectionId &&
+        route.state === "online" &&
+        !this.PendingDisconnects().has(connectionId);
+      if (connectionAlive) {
+        this.BindConnectionRoute(route, connectionId);
+        if (route.supportsSeamlessHandoff) {
+          const topology = WorldTopologyRegistry.Get();
+          const zone = topology?.GetZone(response.mapId);
+          const spatial = this.ClientSpatialContract(response.mapId);
+          this.sendClient(connectionId, ClientMessages.SeamlessZoneHandoff, {
+            handoffEpoch: this.handoffEpochCounter++,
+            worldId: zone?.worldId ?? 0,
+            mapService: response.mapHostName,
+            mapId: response.mapId,
+            mapInstanceId: response.mapInstanceId,
+            channelId: resolvedChannelId,
+            unitId: response.unitId,
+            zoneOriginX: zone?.worldOriginX ?? 0,
+            zoneOriginY: zone?.worldOriginY ?? 0,
+            zoneOriginZ: zone?.worldOriginZ ?? 0,
+            x: response.x,
+            y: response.y,
+            z: response.z,
+            yaw: response.yaw ?? 0,
+            deltaCellX: response.deltaCellX ?? 0,
+            deltaCellZ: response.deltaCellZ ?? 0,
+            serverTick: response.serverTick ?? 0,
+            movementSequence: response.movementSequence ?? 0,
+            fixedUpdateMs: response.fixedUpdateMs,
+            spatialMode: spatial.spatialMode,
+            navigationVersion: spatial.navigationVersion,
+            navigationHash: spatial.navigationHash,
+            widthCells: spatial.widthCells,
+            depthCells: spatial.depthCells,
+            cellSizeMeters: spatial.cellSizeMeters,
+          });
+        } else {
+          // 未声明无缝能力的旧客户端自动降级标准重同步，确保六端永不卡死。
+          this.SeamlessPausedUnits().delete(response.unitId);
+          this.sendClient(connectionId, ClientMessages.MapReady, {
+            account: response.account,
+            mapId: response.mapId,
+            unitId: response.unitId,
+            x: response.x,
+            y: response.y,
+            z: response.z,
+          });
+        }
+      } else {
+        this.SeamlessPausedUnits().delete(response.unitId);
+      }
+
+      this.finishActorTransfer(connectionId);
+      return { switched: true, mapInstanceId: response.mapInstanceId, channelId: resolvedChannelId };
+    } catch (error) {
+      this.SeamlessPausedUnits().delete(source.unitId);
+      releaseReservation();
+      if (error instanceof RpcError && error.code === SystemErrCode.LocationUnavailable) {
+        this.cancelActorTransfer(connectionId);
+        if (!this.disconnecting.has(connectionId)) {
+          this.disconnecting.add(connectionId);
+          this.disconnectClient(connectionId);
+        }
+        throw error;
+      }
+      route.AbortActorMove();
+      this.finishActorTransfer(connectionId);
+      throw error;
+    }
   }
 
   protected RequireCurrentRoute(session: GateSession): GatePlayerRoute {
@@ -1377,6 +1969,8 @@ export class GateScene extends EntryScene {
   }
 
   private RemoveRoute(route: GatePlayerRoute): void {
+    this.ClearAllPendingDisconnectsForAccount(route.account);
+    if (route.map) this.SeamlessPausedUnits().delete(route.map.unitId);
     if (this.routesByAccount.get(route.account) === route) {
       this.routesByAccount.delete(route.account);
     }
@@ -1398,6 +1992,7 @@ export class GateScene extends EntryScene {
   private ToClientEnterMap(
     mapService: string,
     response: M2G_EnterMap,
+    channelId?: number,
   ): G2C_EnterMap {
     return {
       account: response.account,
@@ -1418,7 +2013,47 @@ export class GateScene extends EntryScene {
       numerics: response.numerics,
       starterDungeonCooldownEndAtMs: response.starterDungeonCooldownEndAtMs,
       mapInstanceId: response.mapInstanceId,
+      ...this.ClientWorldMetadata(response.mapId, channelId ?? response.channelId, response.serverTick),
       ...this.ClientSpatialMetadata(response.mapId),
+    };
+  }
+
+  private ClientWorldMetadata(
+    mapId: number,
+    channelId?: number,
+    serverTick?: number,
+  ): Pick<G2C_EnterMap, "worldId" | "zoneOriginX" | "zoneOriginY" | "zoneOriginZ" | "channelId" | "serverTick"> {
+    const zone = WorldTopologyRegistry.Get()?.GetZone(mapId);
+    return {
+      ...(zone ? {
+        worldId: zone.worldId,
+        zoneOriginX: zone.worldOriginX,
+        zoneOriginY: zone.worldOriginY,
+        zoneOriginZ: zone.worldOriginZ,
+      } : {}),
+      ...(channelId !== undefined ? { channelId } : {}),
+      ...(serverTick !== undefined ? { serverTick } : {}),
+    };
+  }
+
+  private ClientSpatialContract(mapId: number): {
+    readonly spatialMode: number;
+    readonly navigationVersion: string;
+    readonly navigationHash: string;
+    readonly widthCells: number;
+    readonly depthCells: number;
+    readonly cellSizeMeters: number;
+  } {
+    const custom = this.TryGetComponent(MapContentProfileComponent);
+    custom?.Seal();
+    const config = custom?.Resolve(mapId)?.spatial ?? GameConfigs.MapConfig.Get(mapId);
+    return {
+      spatialMode: config.spatialMode,
+      navigationVersion: "navigationVersion" in config ? config.navigationVersion as string : "",
+      navigationHash: config.navigationHash,
+      widthCells: config.widthCells,
+      depthCells: config.depthCells,
+      cellSizeMeters: config.cellSizeMeters,
     };
   }
 

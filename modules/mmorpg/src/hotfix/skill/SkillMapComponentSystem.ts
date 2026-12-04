@@ -43,6 +43,14 @@ export class SkillMapComponentSystem extends SkillMapComponent {
 
   Cast(caster: Unit<any[]>, command: SkillCastCommand): SkillCastState {
     this.requireCaster(caster);
+    if (
+      caster instanceof PlayerUnit &&
+      command.targetUnitId !== undefined &&
+      command.targetUnitId > 0 &&
+      command.targetUnitId !== caster.UnitId
+    ) {
+      this.map?.RequireClientViewSynchronized?.(caster);
+    }
     const definition = this.getDefinition(command.skillId);
     const skill = caster.GetComponent(SkillComponent);
     const now = TimeSystem.Instance.ServerNow;

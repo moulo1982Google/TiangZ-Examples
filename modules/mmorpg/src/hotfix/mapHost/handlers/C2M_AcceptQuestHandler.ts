@@ -1,10 +1,11 @@
-import { type C2M_AcceptQuest, type M2C_AcceptQuest, MapProtocol, InteractableComponent, NpcComponent, PlayerUnit, QuestStatus } from "#tiangz/module";
+import { type C2M_AcceptQuest, type M2C_AcceptQuest, MapComponent, MapProtocol, InteractableComponent, NpcComponent, PlayerUnit, QuestStatus } from "#tiangz/module";
 import { QuestComponent } from "#tiangz/module";
 import { unitRpcHandler, type UnitRpcHandler } from "#tiangz/model";
 
 @unitRpcHandler(PlayerUnit, MapProtocol.AcceptQuest)
 export class C2M_AcceptQuestHandler implements UnitRpcHandler<PlayerUnit, C2M_AcceptQuest, M2C_AcceptQuest> {
   async handle(unit: PlayerUnit, request: C2M_AcceptQuest): Promise<M2C_AcceptQuest> {
+    unit.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(unit);
     const npcs = unit.DomainScene().GetComponent(NpcComponent);
     if (npcs.Get(request.npcUnitId)) {
       npcs.ValidateQuestOffer(unit, request.npcUnitId, request.questConfigId);

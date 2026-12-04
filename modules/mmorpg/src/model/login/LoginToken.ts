@@ -5,6 +5,8 @@ export interface LoginTokenClaims {
   readonly characterId: bigint;
   readonly playerConfigId: number;
   readonly displayName?: string;
+  readonly lastMapId?: number;
+  readonly lastMapInstanceId?: bigint;
 }
 
 /**
@@ -23,33 +25,44 @@ export function EncodeLoginToken(claims: LoginTokenClaims): string {
   if (!Number.isSafeInteger(claims.playerConfigId) || claims.playerConfigId <= 0) {
     throw new Error("login token playerConfigId must be positive");
   }
-  return [
+  const parts = [
     encodeURIComponent(claims.processId),
     encodeURIComponent(claims.account),
     claims.loginCount.toString(10),
     claims.characterId.toString(10),
     claims.playerConfigId.toString(10),
     encodeURIComponent(claims.displayName ?? claims.account).replace(/\./g, "%2E"),
-  ].join(".");
+  ];
+  if (claims.lastMapId !== undefined && Number.isSafeInteger(claims.lastMapId) && claims.lastMapId > 0) {
+    const lastInstanceId = claims.lastMapInstanceId ?? 0n;
+    if (lastInstanceId < 0n) throw new Error("login token lastMapInstanceId must be non-negative");
+    parts.push(claims.lastMapId.toString(10), lastInstanceId.toString(10));
+  }
+  return parts.join(".");
 }
 
 export function DecodeLoginToken(token: string): LoginTokenClaims {
   const parts = token.split(".");
-  if (parts.length !== 5 && parts.length !== 6) throw new Error("invalid login token");
+  if (parts.length !== 5 && parts.length !== 6 && parts.length !== 8) throw new Error("invalid login token");
   const loginCount = Number(parts[2]);
   const characterId = BigInt(parts[3]);
   const playerConfigId = Number(parts[4]);
+  const lastMapId = parts.length === 8 ? Number(parts[6]) : undefined;
+  const lastMapInstanceId = parts.length === 8 ? BigInt(parts[7]) : undefined;
   const claims = {
     processId: decodeURIComponent(parts[0]),
     account: decodeURIComponent(parts[1]),
     loginCount,
     characterId,
     playerConfigId,
-    displayName: parts.length === 6 ? decodeURIComponent(parts[5]) : decodeURIComponent(parts[1]),
+    displayName: parts.length >= 6 ? decodeURIComponent(parts[5]) : decodeURIComponent(parts[1]),
+    ...(lastMapId !== undefined ? { lastMapId, lastMapInstanceId } : {}),
   } satisfies LoginTokenClaims;
   if (!claims.processId || !claims.account || !Number.isSafeInteger(loginCount) || loginCount <= 0 ||
     characterId <= 0n || !Number.isSafeInteger(playerConfigId) || playerConfigId <= 0 ||
-    !claims.displayName || claims.displayName.length > 128 || /[\u0000-\u001f\u007f]/.test(claims.displayName)) {
+    !claims.displayName || claims.displayName.length > 128 || /[\u0000-\u001f\u007f]/.test(claims.displayName) ||
+    (lastMapId !== undefined && (!Number.isSafeInteger(lastMapId) || lastMapId <= 0)) ||
+    (lastMapInstanceId !== undefined && lastMapInstanceId < 0n)) {
     throw new Error("invalid login token claims");
   }
   return claims;

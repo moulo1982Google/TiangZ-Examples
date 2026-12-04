@@ -13,6 +13,8 @@ import {
   type Logger,
   type SceneMessageHelper,
   Game,
+  RpcError,
+  SystemErrCode,
   TimeSystem,
   UnitComponent,
   applyEntityExtensions,
@@ -115,6 +117,14 @@ import {
   type HealingResult,
 } from "../combat/CombatComponent";
 import { CombatStateComponent } from "../combat/CombatStateComponent";
+import { RecentEngagementComponent } from "../world/RecentEngagementComponent";
+import {
+  WorldTopologyRegistry,
+  ZoneBoundaryHandoffTracker,
+  type WorldZoneTopology,
+} from "../world/WorldZoneTopology";
+import { canOccupyCell } from "../movement/CellMovement";
+import type { MovementContinuationSnapshot } from "../generated/server/demo/protocol/messages";
 import type { SkillCastState, SkillTransferState } from "../skill/SkillComponent";
 import { SkillComponent } from "../skill/SkillComponent";
 import { QuestComponent, type QuestTransferState } from "../quest/QuestComponent";
@@ -263,6 +273,10 @@ export class MapComponent extends Component<[
     change: AoiVisibilityDelta;
   }>();
   private pendingSpatialMovement: EncodedRouteBroadcast | undefined;
+  private readonly retiredObserverIds = new Set<number>();
+  private readonly unsynchronizedClientViewUnitIds = new Set<number>();
+  private boundaryTracker: ZoneBoundaryHandoffTracker | undefined;
+  private boundaryTrackerTopology: WorldZoneTopology | undefined;
   private readonly pendingPlayerEntries: PendingPlayerEntry[] = [];
   private readonly pendingOfflineCleanup = new Map<number, PlayerUnit>();
   private readonly offlineOperations = new WeakMap<PlayerUnit, Promise<void>>();
@@ -344,6 +358,126 @@ export class MapComponent extends Component<[
 
   get MapInstanceId(): bigint {
     return this.mapInstanceId;
+  }
+
+  /** 当前地图权威逻辑帧号；随无感热切下发以重锚定客户端单调过滤水位。 / Current authoritative logical tick, sent on seamless handoff to re-anchor client monotonic filters. */
+  get ServerTick(): number {
+    return this.serverTick;
+  }
+
+  /** 检查玩家客户端视图是否已完成热切快照同步。 / Reports whether the player's client view has synchronized after a seamless handoff. */
+  IsClientViewSynchronized(unitId: number): boolean {
+    return !this.unsynchronizedClientViewUnitIds.has(unitId);
+  }
+
+  /** 在目标图客户端视图尚未确认同步前拒绝指向地图局部实体的操作，杜绝跨图局部 ID 串台。 / Rejects map-local entity commands on Dst before C2G_MapSnapshotReady to prevent cross-zone local ID confusion. */
+  RequireClientViewSynchronized(unit: PlayerUnit): void {
+    if (this.unsynchronizedClientViewUnitIds.has(unit.UnitId)) {
+      throw new RpcError(
+        SystemErrCode.ActorTransferring,
+        "client map view is synchronizing after seamless handoff",
+      );
+    }
+  }
+
+  MarkClientViewUnsynchronized(unit: PlayerUnit): void {
+    this.requirePlayer(unit);
+    this.unsynchronizedClientViewUnitIds.add(unit.UnitId);
+  }
+
+  /** 同实例重连或直接恢复视图时清除未同步标记。 / Clears the unsynchronized-view flag on same-instance reconnect. */
+  ClearClientViewUnsynchronized(unit: PlayerUnit): void {
+    this.unsynchronizedClientViewUnitIds.delete(unit.UnitId);
+  }
+
+  /** 在目标图 Commit 成功后立即阻断源图向该玩家继续发送 TS 可靠/状态广播。 / Immediately blocks source-map observer broadcasts once target Commit succeeds. */
+  RetireTransferredSourceObserver(unit: PlayerUnit): void {
+    this.retiredObserverIds.add(unit.UnitId);
+    this.gateNamesByUnitId.delete(unit.UnitId);
+  }
+
+  /** 采集玩家当前权威移动序号、连续输入与 Grid2D 亚格步进相位（按目标区原点平移）。 / Captures authoritative movement sequence, held input, and Grid2D sub-cell step phase translated into target-zone cells. */
+  CaptureMovementContinuation(
+    unit: PlayerUnit,
+    deltaCellX = 0,
+    deltaCellZ = 0,
+  ): MovementContinuationSnapshot {
+    const native = unit.GetComponent(NativeUnitRef);
+    const moving = native.moving !== 0;
+    const isExternalSentinel = moving && native.moveEndTick === 0xffff_ffff;
+    const remainingStepTicks = !moving
+      ? 0
+      : isExternalSentinel
+        ? 0xffff_ffff
+        : Math.max(0, native.moveEndTick - this.serverTick);
+    const elapsedStepTicks = !moving || isExternalSentinel
+      ? 0
+      : Math.max(0, this.serverTick - native.moveStartTick);
+    return {
+      movementSequence: native.sequence,
+      inputX: native.inputX,
+      inputZ: native.inputZ,
+      moving,
+      targetCellX: native.targetCellX + deltaCellX,
+      targetCellZ: native.targetCellZ + deltaCellZ,
+      remainingStepTicks,
+      elapsedStepTicks,
+      gridGoalActive: native.gridGoalActive !== 0,
+      gridGoalCellX: native.gridGoalCellX + deltaCellX,
+      gridGoalCellZ: native.gridGoalCellZ + deltaCellZ,
+    };
+  }
+
+  /** 在目标图重建 PlayerUnit 后无损恢复单调移动序号、持键方向与 Grid2D 亚格步进进度。 / Restores monotonic movement sequence, held input, and Grid2D sub-cell progress on the target PlayerUnit. */
+  ApplyMovementContinuation(
+    unit: PlayerUnit,
+    continuation: MovementContinuationSnapshot | undefined,
+  ): void {
+    if (!continuation) return;
+    const native = unit.GetComponent(NativeUnitRef);
+    native.sequence = continuation.movementSequence;
+    native.inputX = continuation.inputX;
+    native.inputZ = continuation.inputZ;
+    if (this.spatialProfile.spatialMode === SpatialMode.Grid2D) {
+      if (
+        continuation.moving &&
+        canOccupyCell(
+          continuation.targetCellX,
+          continuation.targetCellZ,
+          this.spatialProfile.widthCells,
+          this.spatialProfile.depthCells,
+        )
+      ) {
+        native.targetCellX = continuation.targetCellX;
+        native.targetCellZ = continuation.targetCellZ;
+        native.moving = 1;
+        if (continuation.remainingStepTicks === 0xffff_ffff) {
+          native.moveStartTick = 0;
+          native.moveEndTick = 0xffff_ffff;
+        } else {
+          native.moveStartTick = this.serverTick >= continuation.elapsedStepTicks
+            ? this.serverTick - continuation.elapsedStepTicks
+            : 0;
+          native.moveEndTick = Math.min(0xffff_fffe, this.serverTick + continuation.remainingStepTicks);
+        }
+        native.inputChanged = 1;
+      } else if (continuation.inputX !== 0 || continuation.inputZ !== 0) {
+        native.inputChanged = 1;
+      }
+      if (
+        continuation.gridGoalActive &&
+        canOccupyCell(
+          continuation.gridGoalCellX,
+          continuation.gridGoalCellZ,
+          this.spatialProfile.widthCells,
+          this.spatialProfile.depthCells,
+        )
+      ) {
+        native.gridGoalCellX = continuation.gridGoalCellX;
+        native.gridGoalCellZ = continuation.gridGoalCellZ;
+        native.gridGoalActive = 1;
+      }
+    }
   }
 
   get IsDynamic(): boolean {
@@ -777,9 +911,12 @@ export class MapComponent extends Component<[
       },
     });
     const clientRoutes = new MapClientRouteResolver(
-      (unitId) => this.gateNamesByUnitId.get(unitId)
-        ?? this.units.Get<PlayerUnit>(unitId)
-          ?.GetComponent(UnitGateComponent).gateName,
+      (unitId) => {
+        if (this.retiredObserverIds.has(unitId)) return undefined;
+        return this.gateNamesByUnitId.get(unitId)
+          ?? this.units.Get<PlayerUnit>(unitId)
+            ?.GetComponent(UnitGateComponent).gateName;
+      },
       location,
     );
     this.clientBroadcast = new ClientBroadcast(this.broadcast, clientRoutes);
@@ -828,9 +965,16 @@ export class MapComponent extends Component<[
   RestoreOwnedSummons(
     unit: PlayerUnit,
     states: readonly OwnedSummonTransferState[],
+    deferAoiAttach = false,
   ): readonly SummonedUnit[] {
     this.requirePlayer(unit);
-    return this.DomainScene().TryGetComponent(SummonComponent)?.RestoreOwnedState(unit, states) ?? [];
+    return this.DomainScene().TryGetComponent(SummonComponent)?.RestoreOwnedState(unit, states, deferAoiAttach) ?? [];
+  }
+
+  /** 在 2PC Commit 阶段将延迟挂载的召唤物正式发布到目标图 AOI。 / Publishes deferred prepared summons to AOI upon 2PC Commit. */
+  ActivatePreparedSummons(unit: PlayerUnit): readonly AoiVisibilityDelta[] {
+    this.requirePlayer(unit);
+    return this.DomainScene().TryGetComponent(SummonComponent)?.ActivatePreparedOwnedUnits(unit) ?? [];
   }
 
   /** Location提交后同步切换下行缓存、Native AOI路由和Actor fencing token。 / Switches downstream caches, the native AOI route, and the Actor fence after Location commits. */
@@ -911,6 +1055,7 @@ export class MapComponent extends Component<[
       fixedDeltaMs,
     );
     this.pipelineMetrics.movementAdvanceMs += monotonicNow() - startedAt;
+    this.CheckWorldZoneBoundaries();
     startedAt = monotonicNow();
     const visibility = this.pendingPlayerEnterChanges.splice(
       0,
@@ -1092,6 +1237,7 @@ export class MapComponent extends Component<[
           runtime: snapshot.runtimeRevision,
           wallet: snapshot.walletRevision,
           extensions: snapshot.moduleStates,
+          periodicSaveRemainingMs: snapshot.periodicSaveRemainingMs,
         }],
       ]),
     };
@@ -1106,19 +1252,32 @@ export class MapComponent extends Component<[
         gateName: snapshot.gateName,
         gateEpoch: snapshot.gateEpoch,
         mapInstanceId: snapshot.targetMapInstanceId,
-        hasInitialSpawnOverride: false,
-        initialSpawnX: 0,
-        initialSpawnY: 0,
-        initialSpawnZ: 0,
-        initialSpawnYaw: 0,
-        entrySyncMode: EntrySyncMode.Full,
+        hasInitialSpawnOverride: Boolean(snapshot.hasTargetPositionOverride),
+        initialSpawnX: snapshot.targetX ?? 0,
+        initialSpawnY: snapshot.targetY ?? 0,
+        initialSpawnZ: snapshot.targetZ ?? 0,
+        initialSpawnYaw: snapshot.targetYaw ?? 0,
+        entrySyncMode: snapshot.seamless ? EntrySyncMode.SeamlessStaged : EntrySyncMode.Full,
       },
       transfer,
     );
     try {
+      if (snapshot.engagementTargetCharacterId && snapshot.engagementTargetCharacterId > 0n) {
+        player.GetComponent(RecentEngagementComponent).RestoreTransfer({
+          targetCharacterId: snapshot.engagementTargetCharacterId,
+          expiresAtMs: Number(snapshot.engagementExpiresAtMs ?? 0n),
+        });
+      }
+      if (snapshot.movementContinuation) {
+        this.ApplyMovementContinuation(player, snapshot.movementContinuation);
+      }
+      if (snapshot.seamless) {
+        this.unsynchronizedClientViewUnitIds.add(player.UnitId);
+      }
       this.RestoreOwnedSummons(
         player,
         snapshot.ownedSummons.map(fromProtocolOwnedSummonTransfer),
+        true,
       );
       return player;
     } catch (error) {
@@ -1141,6 +1300,7 @@ export class MapComponent extends Component<[
     // candidate map. Remove those temporary Units before disposing the owner,
     // otherwise an unpublished owner would leave orphaned AOI entities.
     this.DomainScene().TryGetComponent(SummonComponent)?.OwnerLeaving(unit);
+    this.unsynchronizedClientViewUnitIds.delete(unit.UnitId);
     this.units.Remove(unit.UnitId);
   }
 
@@ -1262,6 +1422,7 @@ export class MapComponent extends Component<[
       // 仇恨和战斗状态是地图运行态，不跨地图迁移；新地图从脱战状态开始回蓝。
       // Threat and combat state are map runtime state; transfer creates a fresh out-of-combat state.
       player.AddComponent(CombatStateComponent);
+      player.AddComponent(RecentEngagementComponent);
       player.AddComponent(BuffComponent);
       // Unit只持有技能状态；地图上的SkillMapComponent统一以10Hz推进。 / The Unit owns skill state while one map SkillMapComponent advances it at 10 Hz.
       player.AddComponent(
@@ -1392,9 +1553,10 @@ export class MapComponent extends Component<[
       });
     }
 
+    const samePublicZoneTemplate = this.channelId > 0 && persisted.mapId === this.mapId;
     if (
-      persisted.mapId !== this.mapId ||
-      persisted.mapInstanceId !== this.mapInstanceId
+      !samePublicZoneTemplate &&
+      (persisted.mapId !== this.mapId || persisted.mapInstanceId !== this.mapInstanceId)
     ) {
       this.logger.info("player state restored at requested map spawn", {
         account: player.Account,
@@ -1690,20 +1852,33 @@ export class MapComponent extends Component<[
    * Consumes a staged snapshot after successful delivery, retains it on failure,
    * and rebuilds the current authoritative view for repeated acknowledgements.
    */
-  async PublishInitialSnapshot(unit: PlayerUnit): Promise<void> {
+  async PublishInitialSnapshot(
+    unit: PlayerUnit,
+    options?: { readonly seamless?: boolean },
+  ): Promise<void> {
     this.requirePlayer(unit);
     const pending = this.pendingInitialSnapshots.get(unit.UnitId);
     if (pending && pending.actorInstanceId !== unit.InstanceId) {
       this.pendingInitialSnapshots.delete(unit.UnitId);
       throw new Error(`initial snapshot actor changed: ${unit.UnitId}`);
     }
-    const entities = pending?.entities ?? this.EntitySnapshots(unit);
+    // 无缝热切模式现算实时视野（避免丢弃热切窗口内的进出视野实体变更）并剔除观察者自身旧坐标覆盖。
+    // Seamless mode computes a fresh live snapshot so entities entering/leaving during the handoff window are never missed, and excludes self to preserve client prediction.
+    // Authoritatively infer seamless mode if the unit is still unsynchronized, so client/Gate retries never leak self.
+    const isSeamless = Boolean(options?.seamless) || this.unsynchronizedClientViewUnitIds.has(unit.UnitId);
+    const rawEntities = isSeamless
+      ? this.EntitySnapshots(unit)
+      : (pending?.entities ?? this.EntitySnapshots(unit));
+    const entities = isSeamless
+      ? rawEntities.filter((entity) => entity.unitId !== unit.UnitId)
+      : rawEntities;
     await this.clientBroadcast.Publish(
       ClientAudience.Self(unit.UnitId),
       ClientBroadcasts.AoiDelta,
       { serverTick: this.serverTick, enters: entities, leaves: [] },
       this.serverTick,
     );
+    this.unsynchronizedClientViewUnitIds.delete(unit.UnitId);
     if (this.pendingInitialSnapshots.get(unit.UnitId) === pending) {
       this.pendingInitialSnapshots.delete(unit.UnitId);
     }
@@ -1857,6 +2032,7 @@ export class MapComponent extends Component<[
       throw new Error(`second-enter identity mismatch: ${message.account}#${message.unitId}`);
     }
 
+    this.unsynchronizedClientViewUnitIds.delete(unit.UnitId);
     const snapshot = unit.SecondEnterMap();
     return {
       rpcId: message.rpcId,
@@ -1880,6 +2056,8 @@ export class MapComponent extends Component<[
       numerics: snapshot.numerics,
       starterDungeonCooldownEndAtMs: unit.GetComponent(ProgressionComponent).StarterDungeonCooldownEndAtMs,
       mapInstanceId: snapshot.mapInstanceId,
+      channelId: this.channelId,
+      serverTick: this.serverTick,
     };
   }
 
@@ -2065,6 +2243,9 @@ export class MapComponent extends Component<[
     this.pendingPlayerEnterChanges.length = 0;
     this.pendingSpatialChanges.clear();
     this.pendingSpatialMovement = undefined;
+    this.retiredObserverIds.clear();
+    this.unsynchronizedClientViewUnitIds.clear();
+    this.boundaryTracker?.Clear();
 
     for (const unit of this.units.GetAll()) {
       try {
@@ -2203,6 +2384,9 @@ export class MapComponent extends Component<[
     const changes = this.aoi.IsAttached(unit) ? this.aoi.Detach(unit) : [];
     this.pendingInitialSnapshots.delete(unit.UnitId);
     this.gateNamesByUnitId.delete(unit.UnitId);
+    this.retiredObserverIds.delete(unit.UnitId);
+    this.unsynchronizedClientViewUnitIds.delete(unit.UnitId);
+    this.boundaryTracker?.Remove(unit.UnitId);
     this.players.Remove(unit);
     this.units.Remove(unit.UnitId);
     return [...summonChanges, ...changes];
@@ -2391,7 +2575,8 @@ export class MapComponent extends Component<[
         );
         const attachStartedAt = monotonicNow();
         // Attach只由地图准入流程调用，业务Handler不得绕过队列直接把Unit放入AOI。 / Only map admission attaches Units; business handlers must not bypass the queue.
-        const changes = this.aoi.Attach(pending.unit, this.RouteIdForGate(gateName));
+        const changes = [...this.aoi.Attach(pending.unit, this.RouteIdForGate(gateName))];
+        changes.push(...this.ActivatePreparedSummons(pending.unit));
         this.DomainScene().Events.Publish(QuestEvents.Progress, {
           player: pending.unit,
           objectiveType: QuestObjectiveType.EnterMap,
@@ -2658,6 +2843,7 @@ export class MapComponent extends Component<[
   ): BroadcastAudience {
     const routes: { route: string; recipientId: number }[] = [];
     for (const unitId of recipientIds) {
+      if (this.retiredObserverIds.has(unitId)) continue;
       const gateName = this.gateNamesByUnitId.get(unitId);
       if (gateName) {
         routes.push({ route: gateName, recipientId: unitId });
@@ -2672,6 +2858,63 @@ export class MapComponent extends Component<[
       routes.push({ route: fallbackGateName, recipientId: unitId });
     }
     return { key, routes };
+  }
+
+  private CheckWorldZoneBoundaries(): void {
+    const topology = WorldTopologyRegistry.Get();
+    if (!topology || !topology.HasZone(this.mapId)) return;
+    if (this.boundaryTrackerTopology !== topology) {
+      this.boundaryTrackerTopology = topology;
+      this.boundaryTracker = new ZoneBoundaryHandoffTracker(topology);
+    }
+    const tracker = this.boundaryTracker!;
+    const nowMs = TimeSystem.Instance.ServerNow;
+    for (const unit of this.units.GetAll(PlayerUnit)) {
+      if (
+        this.retiredObserverIds.has(unit.UnitId) ||
+        this.unsynchronizedClientViewUnitIds.has(unit.UnitId)
+      ) {
+        continue;
+      }
+      const native = unit.GetComponent(NativeUnitRef);
+      if (native.alive === 0) continue;
+      const isInCombat = unit.GetComponent(CombatStateComponent).IsInCombat();
+      const crossing = tracker.Evaluate(
+        unit.UnitId,
+        this.mapId,
+        native.x,
+        native.y,
+        native.z,
+        isInCombat,
+        nowMs,
+      );
+      if (!crossing) continue;
+      tracker.MarkDispatched(unit.UnitId, nowMs);
+      const gate = unit.GetComponent(UnitGateComponent);
+      const chaseTarget = unit.GetComponent(RecentEngagementComponent).ActiveTargetCharacterId(nowMs);
+      let gateScene;
+      try {
+        gateScene = this.scenes.byName(gate.gateName);
+      } catch {
+        continue;
+      }
+      void Promise.resolve(this.scenes.send(gateScene, GateMessages.RequestSeamlessHandoff, {
+        characterId: unit.CharacterId,
+        unitId: unit.UnitId,
+        sourceMapInstanceId: this.mapInstanceId,
+        sourceActorInstanceId: unit.InstanceId,
+        gateEpoch: gate.gateEpoch,
+        worldId: crossing.sourceZone.worldId,
+        targetZoneMapId: crossing.targetZone.mapConfigId,
+        chaseTargetCharacterId: chaseTarget > 0n ? chaseTarget : undefined,
+      })).catch((error: unknown) => {
+        this.logger.warn("seamless zone handoff hint failed", {
+          unitId: unit.UnitId,
+          targetZoneMapId: crossing.targetZone.mapConfigId,
+          error,
+        });
+      });
+    }
   }
 
   private requirePlayer(unit: PlayerUnit): void {

@@ -57,6 +57,8 @@ message MapEntitySnapshot
   // Current owned-Unit controls. Reaction zero means absent; otherwise the autocast list, including empty, is authoritative.
   uint32 owned_unit_reaction = 37;
   repeated uint32 auto_cast_ability_ids = 38;
+  // B1.5 边界只读视觉投影预留标记；纯 B1 下恒为 false。 / Reserved B1.5 border visual-mirror flag; always false in pure B1.
+  optional bool is_visual_mirror = 39;
 }
 
 message CellMovementState

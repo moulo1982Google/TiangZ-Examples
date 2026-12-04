@@ -10,15 +10,28 @@ export class GateSession extends Session {
   token = "";
   route: GatePlayerRoute | null = null;
   needsSecondEnter = false;
+  supportsSeamlessHandoff = false;
+  lastMapId = 0;
+  lastMapInstanceId = 0n;
 
   /** 绑定本次物理连接的认证信息与长期玩家路由；地图位置不属于 Session。 / Binds authentication and the long-lived player route; map location does not belong to this Session. */
-  BindLogin(account: string, token: string, route: GatePlayerRoute): void {
+  BindLogin(
+    account: string,
+    token: string,
+    route: GatePlayerRoute,
+    supportsSeamlessHandoff = false,
+    lastMapId = 0,
+    lastMapInstanceId = 0n,
+  ): void {
     this.account = account;
     this.characterId = route.characterId;
     this.playerConfigId = route.playerConfigId;
     this.token = token;
     this.route = route;
     this.needsSecondEnter = route.map !== undefined;
+    this.supportsSeamlessHandoff = supportsSeamlessHandoff;
+    this.lastMapId = lastMapId;
+    this.lastMapInstanceId = lastMapInstanceId;
   }
 
   /**
@@ -34,6 +47,9 @@ export class GateSession extends Session {
     this.token = "";
     this.route = null;
     this.needsSecondEnter = false;
+    this.supportsSeamlessHandoff = false;
+    this.lastMapId = 0;
+    this.lastMapInstanceId = 0n;
   }
 
   get IsAuthenticated(): boolean {

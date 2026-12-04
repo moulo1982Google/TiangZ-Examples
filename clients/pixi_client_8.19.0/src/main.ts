@@ -53,9 +53,16 @@ async function enterGame(): Promise<void> {
     const loginAccount = account.value.trim() || `pixi_${Date.now()}`;
     const password = "pixi_demo_password";
     await flow.register(loginAccount, password);
-    const result = await flow.enterGame(loginAccount, password, 1, (text) => {
-      status.textContent = text;
-    });
+    const result = await flow.enterGame(
+      loginAccount,
+      password,
+      1,
+      (text) => {
+        status.textContent = text;
+      },
+      undefined,
+      { supportsSeamlessHandoff: true },
+    );
     gateSocket = result.gateSocket;
     loginResult = result.login;
     showMap(result.enterMap);
@@ -74,16 +81,44 @@ async function switchMap(): Promise<void> {
   try {
     const targetMapId = currentMapId === 1 ? 2 : 1;
     const gate = new GateClient(gateSocket);
-    const [enterMap] = await Promise.all([
-      gate.enterMap({ mapId: targetMapId, mapInstanceId: 0n }),
-      gateSocket.waitForMessage(ClientMessages.MapReady),
-    ]);
+    let enterMap: Parameters<typeof createWorld>[0];
+    try {
+      const response = await awaitWithMapReady(gateSocket, () =>
+        gate.enterPublicMap({ mapConfigId: targetMapId, preferredInstanceId: 0n }),
+      );
+      enterMap = response.enterMap;
+    } catch (error) {
+      // Dynamic-only zones use enterPublicMap; fall back to static enterMap only when PublicMapUnavailable (10073).
+      if ((error as { error?: number } | undefined)?.error !== 10073) throw error;
+      enterMap = await awaitWithMapReady(gateSocket, () =>
+        gate.enterMap({ mapId: targetMapId, mapInstanceId: 0n }),
+      );
+    }
     showMap(enterMap);
   } catch (error) {
     status.textContent = `地图传送失败：${error instanceof Error ? error.message : String(error)}`;
     status.style.color = "#ff8e8e";
   } finally {
     switchingMap = false;
+  }
+}
+
+async function awaitWithMapReady<T>(socket: RpcSocket, fn: () => Promise<T>): Promise<T> {
+  let resolveReady!: () => void;
+  let rejectReady!: (reason: unknown) => void;
+  const readyPromise = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  const timer = setTimeout(() => rejectReady(new Error("timed out waiting for MapReady")), 10_000);
+  const unsubscribe = socket.on(ClientMessages.MapReady, () => resolveReady());
+  try {
+    const result = await fn();
+    await readyPromise;
+    return result;
+  } finally {
+    clearTimeout(timer);
+    unsubscribe();
   }
 }
 
@@ -104,11 +139,25 @@ function showMap(enterMap: Parameters<typeof createWorld>[0]): void {
   }
   currentMapId = enterMap.mapId;
   const mapName = GameConfigs.MapConfig.Get(enterMap.mapId).name;
-  hud.textContent = `${loginResult!.account} | ${mapName} [Map ${enterMap.mapId}] | Unit ${enterMap.unitId} | T 切换地图`;
+  hud.textContent = `${loginResult!.account} | ${mapName} [Map ${enterMap.mapId}] | Host ${enterMap.mapService} | Unit ${enterMap.unitId} | T 切换地图`;
 }
 
 function createWorld(
   enterMap: import("./Generated/SDK/Generated/Model/demo/protocol/messages").G2C_EnterMap,
 ): MapWorld {
-  return new MapWorld(app, gateSocket!, enterMap.unitId, enterMap, () => void switchMap());
+  return new MapWorld(
+    app,
+    gateSocket!,
+    enterMap.unitId,
+    enterMap,
+    () => void switchMap(),
+    (info) => {
+      currentMapId = info.mapId;
+      const mapName = GameConfigs.MapConfig.Get(info.mapId).name;
+      const shardLabel = info.channelId > 0 ? `Shard #${info.channelId}` : "Static";
+      const worldTag = info.worldId > 0 ? `World ${info.worldId} | ` : "";
+      const controlHint = info.worldId > 0 ? "WASD跨界无缝切区 | T手动切图" : "T 切换地图";
+      hud.textContent = `${loginResult!.account} | ${worldTag}Host ${info.mapService} | ${mapName} [Zone ${info.mapId} / ${shardLabel}] | World(${info.worldX.toFixed(0)},${info.worldZ.toFixed(0)}) Local(${info.localX.toFixed(0)},${info.localZ.toFixed(0)}) | Tick ${info.serverTick} | Entities ${info.entityCount} | ${controlHint}`;
+    },
+  );
 }

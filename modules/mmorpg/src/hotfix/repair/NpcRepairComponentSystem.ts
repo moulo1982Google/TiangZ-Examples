@@ -19,6 +19,7 @@ export class NpcRepairComponentSystem extends NpcRepairComponent {
   }
 
   async Repair(player: PlayerUnit, request: C2M_RepairItems): Promise<M2C_RepairItems> {
+    player.DomainScene?.()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(player);
     this.npc.ValidateRepairInteraction(player, request.npcUnitId);
     validateOperationId(request.operationId);
     const operationId = repairOperationId(player.Account, request.operationId);

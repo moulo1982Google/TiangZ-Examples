@@ -232,6 +232,11 @@
       "code": 20065
     },
     {
+      "key": "proto/InnerMessage_S_20001.proto#M2G_RequestSeamlessHandoff",
+      "name": "M2G_RequestSeamlessHandoff",
+      "code": 20086
+    },
+    {
       "key": "proto/InnerMessage_S_20001.proto#M2G_SecondEnterMap",
       "name": "M2G_SecondEnterMap",
       "code": 20018
@@ -282,6 +287,11 @@
       "code": 20079
     },
     {
+      "key": "proto/InnerMessage_S_20001.proto#M2MM_ReleasePublicMapReservation",
+      "name": "M2MM_ReleasePublicMapReservation",
+      "code": 20085
+    },
+    {
       "key": "proto/InnerMessage_S_20001.proto#M2MM_ReservePublicMap",
       "name": "M2MM_ReservePublicMap",
       "code": 20077
@@ -310,6 +320,11 @@
       "key": "proto/InnerMessage_S_20001.proto#MM2M_PublicMapStatus",
       "name": "MM2M_PublicMapStatus",
       "code": 20078
+    },
+    {
+      "key": "proto/InnerMessage_S_20001.proto#MM2M_ReleasePublicMapReservation",
+      "name": "MM2M_ReleasePublicMapReservation",
+      "code": 20084
     },
     {
       "key": "proto/InnerMessage_S_20001.proto#MM2M_ReservePublicMap",
@@ -467,6 +482,11 @@
       "code": 20080
     },
     {
+      "key": "proto/InnerMessage_S_20001.proto#S2MM_RecordZoneCrossing",
+      "name": "S2MM_RecordZoneCrossing",
+      "code": 20087
+    },
+    {
       "key": "proto/InnerMessage_S_20001.proto#S2MM_RegisterMapHost",
       "name": "S2MM_RegisterMapHost",
       "code": 20054
@@ -510,6 +530,11 @@
       "key": "proto/OuterMessage_C_10001.proto#C2G_Ping",
       "name": "C2G_Ping",
       "code": 10024
+    },
+    {
+      "key": "proto/OuterMessage_C_10001.proto#C2G_SyncPartyShard",
+      "name": "C2G_SyncPartyShard",
+      "code": 10117
     },
     {
       "key": "proto/OuterMessage_C_10001.proto#C2M_AcceptQuest",
@@ -837,6 +862,11 @@
       "code": 10056
     },
     {
+      "key": "proto/OuterMessage_C_10001.proto#G2C_SeamlessZoneHandoff",
+      "name": "G2C_SeamlessZoneHandoff",
+      "code": 10116
+    },
+    {
       "key": "proto/OuterMessage_C_10001.proto#G2C_SessionReplaced",
       "name": "G2C_SessionReplaced",
       "code": 10061
@@ -855,6 +885,11 @@
       "key": "proto/OuterMessage_C_10001.proto#G2C_SkillProjectile",
       "name": "G2C_SkillProjectile",
       "code": 10050
+    },
+    {
+      "key": "proto/OuterMessage_C_10001.proto#G2C_SyncPartyShard",
+      "name": "G2C_SyncPartyShard",
+      "code": 10118
     },
     {
       "key": "proto/OuterMessage_C_10001.proto#G2C_UnitPresentation",

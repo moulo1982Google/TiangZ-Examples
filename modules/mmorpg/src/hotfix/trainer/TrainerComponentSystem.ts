@@ -1,6 +1,6 @@
 import { CurrencyComponent, NumericComponent } from "#tiangz/module";
 import { RpcError, systemFor } from "#tiangz/model";
-import { GameErrCode, NumericType, PlayerPersistenceComponent, SkillComponent, TrainerComponent, type C2M_LearnTrainerSkill, type M2C_LearnTrainerSkill, type NpcComponent, type SkillDefinitionProfileComponent, type TrainerContentProfileComponent } from "#tiangz/module";
+import { GameErrCode, MapComponent, NumericType, PlayerPersistenceComponent, SkillComponent, TrainerComponent, type C2M_LearnTrainerSkill, type M2C_LearnTrainerSkill, type NpcComponent, type SkillDefinitionProfileComponent, type TrainerContentProfileComponent } from "#tiangz/module";
 import {
   DecodeTrainerLearnReceipt,
   EncodeTrainerLearnReceipt,
@@ -24,6 +24,7 @@ export class TrainerComponentSystem extends TrainerComponent {
     player: import("#tiangz/module").PlayerUnit,
     request: C2M_LearnTrainerSkill,
   ): Promise<M2C_LearnTrainerSkill> {
+    player.DomainScene?.()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(player);
     validateOperationId(request.operationId);
     const npc = this.npc.ValidateTrainerInteraction(player, request.npcUnitId);
     const trainer = this.content.TryGetDefinition(npc.TrainerId);

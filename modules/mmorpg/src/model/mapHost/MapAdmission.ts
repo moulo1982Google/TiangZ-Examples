@@ -10,14 +10,21 @@ export interface MapHostingCapacity {
 export interface PublicMapPolicy {
   readonly mapConfigId: number;
   readonly maxPlayers: number;
+  /** 常规分流软上限；超过后优先裂变新分片，预留 [softMaxPlayers..maxPlayers] 给组队/追击亲和性溢出准入。 / Soft cap for ordinary consolidation; affinity admissions may overflow up to maxPlayers. */
+  readonly softMaxPlayers?: number;
   readonly minChannels: number;
   readonly idleTimeoutMs: number;
+}
+
+export interface PublicChannelReservation {
+  readonly reservationId: string;
+  readonly expiresAt: number;
 }
 
 export interface HostedPublicChannel {
   readonly channelId: number;
   readonly maxPlayers: number;
-  readonly reservations: Map<bigint, number>;
+  readonly reservations: Map<bigint, PublicChannelReservation>;
 }
 
 /** 规范化并复制私有名单；未提供与空名单具有不同语义。 / Copies a validated private roster; omission differs from an empty roster. */
@@ -106,27 +113,65 @@ export class MapAdmission {
 
   /** 清理超时预留；已创建玩家占用实体席位，不再重复计数。 / Expires reservations and replaces reservations with actual entity occupancy. */
   Sweep(occupants: ReadonlyMap<bigint, ReadonlySet<bigint>>, now = Date.now()): void {
-    for (const [id, channel] of [...this.Channels, ...this.PrivateMaps]) {
-      for (const [characterId, expires] of channel.reservations) {
-        if (expires <= now || occupants.get(id)?.has(characterId)) channel.reservations.delete(characterId);
+    for (const [id, channel] of this.Channels) {
+      for (const [characterId, entry] of channel.reservations) {
+        if (entry.expiresAt <= now || occupants.get(id)?.has(characterId)) channel.reservations.delete(characterId);
+      }
+    }
+    for (const [id, privateMap] of this.PrivateMaps) {
+      for (const [characterId, expires] of privateMap.reservations) {
+        if (expires <= now || occupants.get(id)?.has(characterId)) privateMap.reservations.delete(characterId);
       }
     }
   }
 
-  /** 原子预留一个角色席位；重试复用截止时间，不延长过期请求。 / Atomically reserves a character seat; retries retain the original deadline. */
-  Reserve(instanceId: bigint, characterId: bigint, occupants: ReadonlyMap<bigint, ReadonlySet<bigint>>, now = Date.now()): number {
+  /** 原子预留一个角色席位；支持软/硬上限与幂等预留令牌，重试不延长过期截止时间。 / Atomically reserves a character seat with optional occupancy ceiling and idempotent reservation token without extending expiry. */
+  Reserve(
+    instanceId: bigint,
+    characterId: bigint,
+    occupants: ReadonlyMap<bigint, ReadonlySet<bigint>>,
+    now = Date.now(),
+    reservationId = "",
+    maxOccupancy?: number,
+  ): number {
     if (characterId <= 0n) throw new Error("character identity is required");
     this.Sweep(occupants, now);
     const channel = this.Channels.get(instanceId);
     if (!channel) throw new Error("not a public channel");
     if (occupants.get(instanceId)?.has(characterId)) return now + 30_000;
     const existing = channel.reservations.get(characterId);
-    if (existing) return existing;
-    if ((occupants.get(instanceId)?.size ?? 0) + channel.reservations.size >= channel.maxPlayers) return 0;
+    if (existing) {
+      if (reservationId && existing.reservationId !== reservationId) {
+        channel.reservations.set(characterId, { reservationId, expiresAt: existing.expiresAt });
+      }
+      return existing.expiresAt;
+    }
+    const effectiveCap =
+      maxOccupancy !== undefined && Number.isSafeInteger(maxOccupancy) && maxOccupancy > 0
+        ? Math.min(maxOccupancy, channel.maxPlayers)
+        : channel.maxPlayers;
+    if ((occupants.get(instanceId)?.size ?? 0) + channel.reservations.size >= effectiveCap) return 0;
     if (!this.HasHostSeat(characterId, occupants)) return 0;
     const expires = now + 30_000;
-    channel.reservations.set(characterId, expires);
+    channel.reservations.set(characterId, { reservationId, expiresAt: expires });
     return expires;
+  }
+
+  /** 按 reservationId 精确释放未消费预留，避免迟到释放误删后续新一轮预留。 / Releases an unconsumed reservation only when reservationId matches, preventing late releases from deleting a newer reservation. */
+  ReleaseReservation(
+    instanceId: bigint,
+    characterId: bigint,
+    reservationId: string,
+    occupants: ReadonlyMap<bigint, ReadonlySet<bigint>>,
+    now = Date.now(),
+  ): boolean {
+    if (characterId <= 0n || !reservationId) return false;
+    this.Sweep(occupants, now);
+    const channel = this.Channels.get(instanceId);
+    const existing = channel?.reservations.get(characterId);
+    if (!existing || existing.reservationId !== reservationId) return false;
+    channel!.reservations.delete(characterId);
+    return true;
   }
 
   /** 在同步玩家工厂内消费席位，覆盖首次进入、同宿主及跨宿主迁移。 / Consumes admission synchronously inside all player creation and transfer paths. */

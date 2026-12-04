@@ -28,7 +28,10 @@ import {
 } from "./PlayerRepository";
 
 export const PLAYER_PERIODIC_SNAPSHOT_INTERVAL_MS = 30_000;
-export type PlayerPersistenceTransfer = PlayerPersistenceRevisions & { readonly extensions?: readonly PlayerPersistenceExtensionState[] };
+export type PlayerPersistenceTransfer = PlayerPersistenceRevisions & {
+  readonly extensions?: readonly PlayerPersistenceExtensionState[];
+  readonly periodicSaveRemainingMs?: number;
+};
 const PLAYER_PERIODIC_RETRY_MS = 5_000;
 const MAX_PERSISTENCE_EXTENSION_ID_LENGTH = 128;
 const MAX_PERSISTENCE_EXTENSION_PAYLOAD_BYTES = 1_048_576;
@@ -97,15 +100,42 @@ export class PlayerPersistenceComponent extends Component<[
     this.transferredSource = true;
   }
 
+  /** 检查是否存在未落定快照或未决多记录事务，供无缝热切延后避让使用。 / Checks whether any snapshot or uncertain multi-record transaction is still in flight. */
+  HasPendingOrUncertainWork(): boolean {
+    return this.pendingSnapshots.length > 0 || this.uncertainOperations.size > 0;
+  }
+
+  /** 返回距离下一次周期存盘的剩余毫秒数，用于跨图继承防存盘饥饿。 / Returns clamped remaining ms until next periodic save for cross-zone preservation. */
+  PeriodicSaveRemainingMs(nowMs = Date.now()): number {
+    return Math.max(0, Math.min(PLAYER_PERIODIC_SNAPSHOT_INTERVAL_MS, Math.floor(this.nextPeriodicSaveAtMs - nowMs)));
+  }
+
   CaptureTransfer(): PlayerPersistenceTransfer {
-    if (this.pendingSnapshots.length > 0) throw new Error("cannot transfer with an unresolved player snapshot");
-    return { ...this.Revisions, extensions: this.CapturePersistenceExtensions() };
+    if (this.pendingSnapshots.length > 0) {
+      throw new Error("cannot transfer with an unresolved player snapshot");
+    }
+    return {
+      ...this.Revisions,
+      extensions: this.CapturePersistenceExtensions(),
+      periodicSaveRemainingMs: this.PeriodicSaveRemainingMs(),
+    };
   }
 
   RestoreTransfer(revisions: PlayerPersistenceTransfer): void {
     validateRevisions(revisions);
     this.revisions = ClonePlayerPersistenceRevisions(revisions);
     if (revisions.extensions) this.RestorePersistenceExtensions(revisions.extensions);
+    if (
+      revisions.periodicSaveRemainingMs !== undefined &&
+      Number.isFinite(revisions.periodicSaveRemainingMs)
+    ) {
+      this.nextPeriodicSaveAtMs =
+        Date.now() +
+        Math.max(
+          0,
+          Math.min(PLAYER_PERIODIC_SNAPSHOT_INTERVAL_MS, Math.floor(revisions.periodicSaveRemainingMs)),
+        );
+    }
   }
 
   /**
@@ -249,6 +279,20 @@ export class PlayerPersistenceComponent extends Component<[
     return this.uncertainOperations.has(operationId);
   }
 
+  /** 在外部调用方明确确认或放弃失败事务后移除未决标记，避免永久阻塞后续无缝热切。 / Clears an operation from uncertainOperations after authoritative rollback or abandonment. */
+  ClearUncertainOperation(operationId: string): void {
+    this.uncertainOperations.delete(operationId);
+  }
+
+  /** 对端离场后通过单边历史回执恢复已提交多记录事务时，同步本角色最新领域 revision 并清除未决标记。 / Advances local domain revisions and clears uncertainty after recovering a committed multi-transaction receipt when the partner already left. */
+  ApplyRecoveredMultiTransactionReceipt(
+    operationId: string,
+    receipt: PlayerMultiTransactionReceipt,
+  ): void {
+    this.applyCommittedRevisions(receipt.revisions);
+    this.uncertainOperations.delete(operationId);
+  }
+
   /** 查询指定领域集合的原始业务回执；调用方必须与首次提交使用相同集合。 / Loads the original receipt for the exact domain set used by the first commit. */
   async LoadTransaction(
     operationId: string,
@@ -257,7 +301,11 @@ export class PlayerPersistenceComponent extends Component<[
     const player = this.GetParent<PlayerUnit>();
     const keys = normalizeDomains(domains).map((domain) => ({ characterId: player.CharacterId, domain }));
     const receipt = await Promise.resolve(this.repository.LoadTransaction(keys, operationId));
-    if (!receipt) return undefined;
+    if (!receipt) {
+      // DBProxy 权威确认该回执未落库，清除未决标记防止永久阻塞无缝迁移。
+      this.uncertainOperations.delete(operationId);
+      return undefined;
+    }
     this.applyCommittedRevisions(receipt.revisions);
     this.uncertainOperations.delete(operationId);
     return cloneTransactionReceipt(receipt);
@@ -346,7 +394,12 @@ export class PlayerPersistenceComponent extends Component<[
       for (const domain of normalizeDomains(participant.domains)) keys.push({ characterId, domain });
     }
     const receipt = await Promise.resolve(this.repository.LoadMultiTransaction(keys, operationId));
-    if (!receipt) return undefined;
+    if (!receipt) {
+      for (const participant of normalized) {
+        participant.persistence.uncertainOperations.delete(operationId);
+      }
+      return undefined;
+    }
     for (const participant of normalized) {
       participant.persistence.applyCommittedRevisions(receipt.revisions);
       participant.persistence.uncertainOperations.delete(operationId);

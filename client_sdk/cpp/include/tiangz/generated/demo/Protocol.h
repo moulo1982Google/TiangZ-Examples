@@ -179,6 +179,7 @@ struct MapEntitySnapshot {
   std::uint32_t runtimeProfileRevision = 0;
   std::uint32_t ownedUnitReaction = 0;
   std::vector<std::uint32_t> autoCastAbilityIds;
+  std::optional<bool> isVisualMirror;
 };
 
 struct MapEntitySnapshotCodec {
@@ -454,6 +455,13 @@ struct MapEntitySnapshotCodec {
             reader.Skip(tag.wireType);
           }
           break;
+        case 39:
+          if (tag.wireType == 0) {
+            value.isVisualMirror = reader.Bool();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
         default:
           reader.Skip(tag.wireType);
           break;
@@ -502,6 +510,7 @@ struct MapEntitySnapshotCodec {
     writer.UInt32(36, value.runtimeProfileRevision);
     writer.UInt32(37, value.ownedUnitReaction);
     for (const auto& item : value.autoCastAbilityIds) writer.UInt32(38, item, true);
+    if (value.isVisualMirror.has_value()) writer.Bool(39, *value.isVisualMirror);
     return writer.Finish();
   }
 };
@@ -2935,6 +2944,7 @@ struct C2G_LoginGate {
   std::string account;
   std::string token;
   std::optional<std::uint64_t> characterId;
+  std::optional<bool> supportsSeamlessHandoff;
 };
 
 struct C2G_LoginGateCodec {
@@ -2972,6 +2982,13 @@ struct C2G_LoginGateCodec {
             reader.Skip(tag.wireType);
           }
           break;
+        case 4:
+          if (tag.wireType == 0) {
+            value.supportsSeamlessHandoff = reader.Bool();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
         default:
           reader.Skip(tag.wireType);
           break;
@@ -2986,6 +3003,7 @@ struct C2G_LoginGateCodec {
     writer.String(1, value.account);
     writer.String(2, value.token);
     if (value.characterId.has_value()) writer.UInt64(3, *value.characterId);
+    if (value.supportsSeamlessHandoff.has_value()) writer.Bool(4, *value.supportsSeamlessHandoff);
     return writer.Finish();
   }
 };
@@ -3135,6 +3153,12 @@ struct G2C_EnterMap {
   std::vector<std::uint32_t> knownSkillIds;
   std::vector<UnitNumericDelta> numerics;
   std::vector<SkillProficiencySnapshot> proficiencies;
+  std::optional<std::uint32_t> worldId;
+  std::optional<float> zoneOriginX;
+  std::optional<float> zoneOriginY;
+  std::optional<float> zoneOriginZ;
+  std::optional<std::uint32_t> channelId;
+  std::optional<std::uint32_t> serverTick;
 };
 
 struct G2C_EnterMapCodec {
@@ -3312,6 +3336,48 @@ struct G2C_EnterMapCodec {
             reader.Skip(tag.wireType);
           }
           break;
+        case 22:
+          if (tag.wireType == 0) {
+            value.worldId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 23:
+          if (tag.wireType == 5) {
+            value.zoneOriginX = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 24:
+          if (tag.wireType == 5) {
+            value.zoneOriginY = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 25:
+          if (tag.wireType == 5) {
+            value.zoneOriginZ = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 26:
+          if (tag.wireType == 0) {
+            value.channelId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 27:
+          if (tag.wireType == 0) {
+            value.serverTick = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
         default:
           reader.Skip(tag.wireType);
           break;
@@ -3346,6 +3412,12 @@ struct G2C_EnterMapCodec {
     for (const auto& item : value.knownSkillIds) writer.UInt32(19, item, true);
     for (const auto& item : value.numerics) writer.BytesField(20, UnitNumericDeltaCodec::Encode(item), true);
     for (const auto& item : value.proficiencies) writer.BytesField(21, SkillProficiencySnapshotCodec::Encode(item), true);
+    if (value.worldId.has_value()) writer.UInt32(22, *value.worldId);
+    if (value.zoneOriginX.has_value()) writer.Float(23, *value.zoneOriginX);
+    if (value.zoneOriginY.has_value()) writer.Float(24, *value.zoneOriginY);
+    if (value.zoneOriginZ.has_value()) writer.Float(25, *value.zoneOriginZ);
+    if (value.channelId.has_value()) writer.UInt32(26, *value.channelId);
+    if (value.serverTick.has_value()) writer.UInt32(27, *value.serverTick);
     return writer.Finish();
   }
 };
@@ -3875,6 +3947,7 @@ struct G2C_SessionReplacedCodec {
 struct C2G_MapSnapshotReady {
   std::optional<std::uint32_t> rpcId;
   std::uint32_t unitId = 0;
+  std::optional<std::uint64_t> expectedMapInstanceId;
 };
 
 struct C2G_MapSnapshotReadyCodec {
@@ -3898,6 +3971,13 @@ struct C2G_MapSnapshotReadyCodec {
             reader.Skip(tag.wireType);
           }
           break;
+        case 2:
+          if (tag.wireType == 0) {
+            value.expectedMapInstanceId = reader.UInt64();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
         default:
           reader.Skip(tag.wireType);
           break;
@@ -3910,6 +3990,7 @@ struct C2G_MapSnapshotReadyCodec {
     tiangz::client::BinaryWriter writer;
     if (value.rpcId.has_value()) writer.UInt32(90, *value.rpcId);
     writer.UInt32(1, value.unitId);
+    if (value.expectedMapInstanceId.has_value()) writer.UInt64(2, *value.expectedMapInstanceId);
     return writer.Finish();
   }
 };
@@ -9959,6 +10040,375 @@ struct M2C_InvokeUnitActionCodec {
   }
 };
 
+struct G2C_SeamlessZoneHandoff {
+  std::uint32_t handoffEpoch = 0;
+  std::uint32_t worldId = 0;
+  std::string mapService;
+  std::uint32_t mapId = 0;
+  std::uint64_t mapInstanceId = 0;
+  std::uint32_t channelId = 0;
+  std::uint32_t unitId = 0;
+  float zoneOriginX = 0.0;
+  float zoneOriginY = 0.0;
+  float zoneOriginZ = 0.0;
+  float x = 0.0;
+  float y = 0.0;
+  float z = 0.0;
+  float yaw = 0.0;
+  std::int32_t deltaCellX = 0;
+  std::int32_t deltaCellZ = 0;
+  std::uint32_t serverTick = 0;
+  std::uint32_t movementSequence = 0;
+  std::uint32_t fixedUpdateMs = 0;
+  std::uint32_t spatialMode = 0;
+  std::string navigationVersion;
+  std::string navigationHash;
+  std::uint32_t widthCells = 0;
+  std::uint32_t depthCells = 0;
+  float cellSizeMeters = 0.0;
+};
+
+struct G2C_SeamlessZoneHandoffCodec {
+  static G2C_SeamlessZoneHandoff Decode(const tiangz::client::Bytes& payload) {
+    tiangz::client::BinaryReader reader(payload);
+    G2C_SeamlessZoneHandoff value;
+    while (!reader.Eof()) {
+      const auto tag = reader.Tag();
+      switch (tag.fieldNo) {
+        case 1:
+          if (tag.wireType == 0) {
+            value.handoffEpoch = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 2:
+          if (tag.wireType == 0) {
+            value.worldId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 3:
+          if (tag.wireType == 2) {
+            value.mapService = reader.String();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 4:
+          if (tag.wireType == 0) {
+            value.mapId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 5:
+          if (tag.wireType == 0) {
+            value.mapInstanceId = reader.UInt64();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 6:
+          if (tag.wireType == 0) {
+            value.channelId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 7:
+          if (tag.wireType == 0) {
+            value.unitId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 8:
+          if (tag.wireType == 5) {
+            value.zoneOriginX = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 9:
+          if (tag.wireType == 5) {
+            value.zoneOriginY = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 10:
+          if (tag.wireType == 5) {
+            value.zoneOriginZ = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 11:
+          if (tag.wireType == 5) {
+            value.x = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 12:
+          if (tag.wireType == 5) {
+            value.y = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 13:
+          if (tag.wireType == 5) {
+            value.z = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 14:
+          if (tag.wireType == 5) {
+            value.yaw = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 15:
+          if (tag.wireType == 0) {
+            value.deltaCellX = reader.SInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 16:
+          if (tag.wireType == 0) {
+            value.deltaCellZ = reader.SInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 17:
+          if (tag.wireType == 0) {
+            value.serverTick = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 18:
+          if (tag.wireType == 0) {
+            value.movementSequence = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 19:
+          if (tag.wireType == 0) {
+            value.fixedUpdateMs = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 20:
+          if (tag.wireType == 0) {
+            value.spatialMode = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 21:
+          if (tag.wireType == 2) {
+            value.navigationVersion = reader.String();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 22:
+          if (tag.wireType == 2) {
+            value.navigationHash = reader.String();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 23:
+          if (tag.wireType == 0) {
+            value.widthCells = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 24:
+          if (tag.wireType == 0) {
+            value.depthCells = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 25:
+          if (tag.wireType == 5) {
+            value.cellSizeMeters = reader.Float();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        default:
+          reader.Skip(tag.wireType);
+          break;
+      }
+    }
+    return value;
+  }
+
+  static tiangz::client::Bytes Encode(const G2C_SeamlessZoneHandoff& value) {
+    tiangz::client::BinaryWriter writer;
+    writer.UInt32(1, value.handoffEpoch);
+    writer.UInt32(2, value.worldId);
+    writer.String(3, value.mapService);
+    writer.UInt32(4, value.mapId);
+    writer.UInt64(5, value.mapInstanceId);
+    writer.UInt32(6, value.channelId);
+    writer.UInt32(7, value.unitId);
+    writer.Float(8, value.zoneOriginX);
+    writer.Float(9, value.zoneOriginY);
+    writer.Float(10, value.zoneOriginZ);
+    writer.Float(11, value.x);
+    writer.Float(12, value.y);
+    writer.Float(13, value.z);
+    writer.Float(14, value.yaw);
+    writer.SInt32(15, value.deltaCellX);
+    writer.SInt32(16, value.deltaCellZ);
+    writer.UInt32(17, value.serverTick);
+    writer.UInt32(18, value.movementSequence);
+    writer.UInt32(19, value.fixedUpdateMs);
+    writer.UInt32(20, value.spatialMode);
+    writer.String(21, value.navigationVersion);
+    writer.String(22, value.navigationHash);
+    writer.UInt32(23, value.widthCells);
+    writer.UInt32(24, value.depthCells);
+    writer.Float(25, value.cellSizeMeters);
+    return writer.Finish();
+  }
+};
+
+struct C2G_SyncPartyShard {
+  std::optional<std::uint32_t> rpcId;
+  std::string partyNamespace;
+};
+
+struct C2G_SyncPartyShardCodec {
+  static C2G_SyncPartyShard Decode(const tiangz::client::Bytes& payload) {
+    tiangz::client::BinaryReader reader(payload);
+    C2G_SyncPartyShard value;
+    while (!reader.Eof()) {
+      const auto tag = reader.Tag();
+      switch (tag.fieldNo) {
+        case 90:
+          if (tag.wireType == 0) {
+            value.rpcId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 1:
+          if (tag.wireType == 2) {
+            value.partyNamespace = reader.String();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        default:
+          reader.Skip(tag.wireType);
+          break;
+      }
+    }
+    return value;
+  }
+
+  static tiangz::client::Bytes Encode(const C2G_SyncPartyShard& value) {
+    tiangz::client::BinaryWriter writer;
+    if (value.rpcId.has_value()) writer.UInt32(90, *value.rpcId);
+    writer.String(1, value.partyNamespace);
+    return writer.Finish();
+  }
+};
+
+struct G2C_SyncPartyShard {
+  std::optional<std::string> message;
+  std::optional<std::uint32_t> error;
+  std::optional<std::uint32_t> rpcId;
+  bool switched = false;
+  std::uint64_t mapInstanceId = 0;
+  std::uint32_t channelId = 0;
+};
+
+struct G2C_SyncPartyShardCodec {
+  static G2C_SyncPartyShard Decode(const tiangz::client::Bytes& payload) {
+    tiangz::client::BinaryReader reader(payload);
+    G2C_SyncPartyShard value;
+    while (!reader.Eof()) {
+      const auto tag = reader.Tag();
+      switch (tag.fieldNo) {
+        case 92:
+          if (tag.wireType == 2) {
+            value.message = reader.String();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 91:
+          if (tag.wireType == 0) {
+            value.error = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 90:
+          if (tag.wireType == 0) {
+            value.rpcId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 1:
+          if (tag.wireType == 0) {
+            value.switched = reader.Bool();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 2:
+          if (tag.wireType == 0) {
+            value.mapInstanceId = reader.UInt64();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        case 3:
+          if (tag.wireType == 0) {
+            value.channelId = reader.UInt32();
+          } else {
+            reader.Skip(tag.wireType);
+          }
+          break;
+        default:
+          reader.Skip(tag.wireType);
+          break;
+      }
+    }
+    return value;
+  }
+
+  static tiangz::client::Bytes Encode(const G2C_SyncPartyShard& value) {
+    tiangz::client::BinaryWriter writer;
+    if (value.message.has_value()) writer.String(92, *value.message);
+    if (value.error.has_value()) writer.UInt32(91, *value.error);
+    if (value.rpcId.has_value()) writer.UInt32(90, *value.rpcId);
+    writer.Bool(1, value.switched);
+    writer.UInt64(2, value.mapInstanceId);
+    writer.UInt32(3, value.channelId);
+    return writer.Finish();
+  }
+};
+
 namespace MsgCode {
 inline constexpr std::uint16_t C2S_GetLoginServiceAddr = 10002;
 inline constexpr std::uint16_t S2C_GetLoginServiceAddr = 10003;
@@ -10072,6 +10522,9 @@ inline constexpr std::uint16_t C2M_CancelSkill = 10108;
 inline constexpr std::uint16_t M2C_CancelSkill = 10109;
 inline constexpr std::uint16_t C2M_InvokeUnitAction = 10110;
 inline constexpr std::uint16_t M2C_InvokeUnitAction = 10111;
+inline constexpr std::uint16_t G2C_SeamlessZoneHandoff = 10116;
+inline constexpr std::uint16_t C2G_SyncPartyShard = 10117;
+inline constexpr std::uint16_t G2C_SyncPartyShard = 10118;
 } // namespace MsgCode
 
 inline constexpr tiangz::client::RpcDescriptor<C2S_GetLoginServiceAddr, S2C_GetLoginServiceAddr, C2S_GetLoginServiceAddrCodec, S2C_GetLoginServiceAddrCodec> LoginMgr_GetLoginServiceAddr{
@@ -10246,6 +10699,10 @@ inline constexpr tiangz::client::RpcDescriptor<C2M_InvokeUnitAction, M2C_InvokeU
   "Map.InvokeUnitAction", MsgCode::C2M_InvokeUnitAction, MsgCode::M2C_InvokeUnitAction
 };
 
+inline constexpr tiangz::client::RpcDescriptor<C2G_SyncPartyShard, G2C_SyncPartyShard, C2G_SyncPartyShardCodec, G2C_SyncPartyShardCodec> Gate_SyncPartyShard{
+  "Gate.SyncPartyShard", MsgCode::C2G_SyncPartyShard, MsgCode::G2C_SyncPartyShard
+};
+
 inline constexpr tiangz::client::MessageDescriptor<G2C_MapReady, G2C_MapReadyCodec> Client_MapReady{
   "Client.MapReady", MsgCode::G2C_MapReady
 };
@@ -10348,6 +10805,10 @@ inline constexpr tiangz::client::MessageDescriptor<G2C_CombatResult, G2C_CombatR
 
 inline constexpr tiangz::client::MessageDescriptor<G2C_UnitPresentation, G2C_UnitPresentationCodec> Client_UnitPresentation{
   "Client.UnitPresentation", MsgCode::G2C_UnitPresentation
+};
+
+inline constexpr tiangz::client::MessageDescriptor<G2C_SeamlessZoneHandoff, G2C_SeamlessZoneHandoffCodec> Client_SeamlessZoneHandoff{
+  "Client.SeamlessZoneHandoff", MsgCode::G2C_SeamlessZoneHandoff
 };
 
 } // namespace tiangz::protocol::demo

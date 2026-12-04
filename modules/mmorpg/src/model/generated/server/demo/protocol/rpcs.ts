@@ -17,6 +17,8 @@ import {
   C2G_MapSnapshotReadyCodec,
   C2G_Ping,
   C2G_PingCodec,
+  C2G_SyncPartyShard,
+  C2G_SyncPartyShardCodec,
   C2M_AcceptQuest,
   C2M_AcceptQuestCodec,
   C2M_AttackMonster,
@@ -103,6 +105,8 @@ import {
   G2C_MapSnapshotReadyCodec,
   G2C_Ping,
   G2C_PingCodec,
+  G2C_SyncPartyShard,
+  G2C_SyncPartyShardCodec,
   G2M_ClaimStarterDungeonEntry,
   G2M_ClaimStarterDungeonEntryCodec,
   G2M_EnterMap,
@@ -229,6 +233,8 @@ import {
   M2MM_CreateAssignedDynamicMapCodec,
   M2MM_PublicMapStatus,
   M2MM_PublicMapStatusCodec,
+  M2MM_ReleasePublicMapReservation,
+  M2MM_ReleasePublicMapReservationCodec,
   M2MM_ReservePublicMap,
   M2MM_ReservePublicMapCodec,
   M2M_AbortPlayerTransfer,
@@ -253,6 +259,8 @@ import {
   MM2M_CreateAssignedDynamicMapCodec,
   MM2M_PublicMapStatus,
   MM2M_PublicMapStatusCodec,
+  MM2M_ReleasePublicMapReservation,
+  MM2M_ReleasePublicMapReservationCodec,
   MM2M_ReservePublicMap,
   MM2M_ReservePublicMapCodec,
   MM2S_AcquirePublicMap,
@@ -453,7 +461,7 @@ export const MapProtocol = {
     requestCodec: C2M_AttackMonsterCodec,
     responseCodec: M2C_AttackMonsterCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   LootMonster: defineRpc<C2M_LootMonster, M2C_LootMonster>({
     name: "Map.LootMonster",
@@ -462,7 +470,7 @@ export const MapProtocol = {
     requestCodec: C2M_LootMonsterCodec,
     responseCodec: M2C_LootMonsterCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   InspectLootMonster: defineRpc<C2M_InspectLootMonster, M2C_InspectLootMonster>({
     name: "Map.InspectLootMonster",
@@ -471,7 +479,7 @@ export const MapProtocol = {
     requestCodec: C2M_InspectLootMonsterCodec,
     responseCodec: M2C_InspectLootMonsterCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   OpenNpcShop: defineRpc<C2M_OpenNpcShop, M2C_OpenNpcShop>({
     name: "Map.OpenNpcShop",
@@ -480,7 +488,7 @@ export const MapProtocol = {
     requestCodec: C2M_OpenNpcShopCodec,
     responseCodec: M2C_OpenNpcShopCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   BuyNpcShopItem: defineRpc<C2M_BuyNpcShopItem, M2C_BuyNpcShopItem>({
     name: "Map.BuyNpcShopItem",
@@ -489,7 +497,7 @@ export const MapProtocol = {
     requestCodec: C2M_BuyNpcShopItemCodec,
     responseCodec: M2C_BuyNpcShopItemCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   SellItem: defineRpc<C2M_SellItem, M2C_SellItem>({
     name: "Map.SellItem",
@@ -498,7 +506,7 @@ export const MapProtocol = {
     requestCodec: C2M_SellItemCodec,
     responseCodec: M2C_SellItemCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   RepairItems: defineRpc<C2M_RepairItems, M2C_RepairItems>({
     name: "Map.RepairItems",
@@ -507,7 +515,7 @@ export const MapProtocol = {
     requestCodec: C2M_RepairItemsCodec,
     responseCodec: M2C_RepairItemsCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   RequestPlayerTrade: defineRpc<C2M_RequestPlayerTrade, M2C_RequestPlayerTrade>({
     name: "Map.RequestPlayerTrade",
@@ -579,7 +587,7 @@ export const MapProtocol = {
     requestCodec: C2M_UseInteractableCodec,
     responseCodec: M2C_UseInteractableCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   AcceptQuest: defineRpc<C2M_AcceptQuest, M2C_AcceptQuest>({
     name: "Map.AcceptQuest",
@@ -588,7 +596,7 @@ export const MapProtocol = {
     requestCodec: C2M_AcceptQuestCodec,
     responseCodec: M2C_AcceptQuestCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   CompleteQuest: defineRpc<C2M_CompleteQuest, M2C_CompleteQuest>({
     name: "Map.CompleteQuest",
@@ -597,7 +605,7 @@ export const MapProtocol = {
     requestCodec: C2M_CompleteQuestCodec,
     responseCodec: M2C_CompleteQuestCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   TriggerNpcInteraction: defineRpc<C2M_TriggerNpcInteraction, M2C_TriggerNpcInteraction>({
     name: "Map.TriggerNpcInteraction",
@@ -606,7 +614,7 @@ export const MapProtocol = {
     requestCodec: C2M_TriggerNpcInteractionCodec,
     responseCodec: M2C_TriggerNpcInteractionCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   TriggerMonsterSignal: defineRpc<C2M_TriggerMonsterSignal, M2C_TriggerMonsterSignal>({
     name: "Map.TriggerMonsterSignal",
@@ -615,7 +623,7 @@ export const MapProtocol = {
     requestCodec: C2M_TriggerMonsterSignalCodec,
     responseCodec: M2C_TriggerMonsterSignalCodec,
     routing: "actor-location",
-    duringTransfer: "queue",
+    duringTransfer: "reject",
   }),
   CastSkill: defineRpc<C2M_CastSkill, M2C_CastSkill>({
     name: "Map.CastSkill",
@@ -718,6 +726,13 @@ export const GateProtocol = {
     responseCode: MsgCode.G2C_LogoutCharacter,
     requestCodec: C2G_LogoutCharacterCodec,
     responseCodec: G2C_LogoutCharacterCodec,
+  }),
+  SyncPartyShard: defineRpc<C2G_SyncPartyShard, G2C_SyncPartyShard>({
+    name: "Gate.SyncPartyShard",
+    requestCode: MsgCode.C2G_SyncPartyShard,
+    responseCode: MsgCode.G2C_SyncPartyShard,
+    requestCodec: C2G_SyncPartyShardCodec,
+    responseCodec: G2C_SyncPartyShardCodec,
   }),
 };
 
@@ -824,6 +839,13 @@ export const PublicMapHostProtocol = {
     responseCode: MsgCode.M2MM_ReservePublicMap,
     requestCodec: MM2M_ReservePublicMapCodec,
     responseCodec: M2MM_ReservePublicMapCodec,
+  }),
+  ReleaseReservation: defineRpc<MM2M_ReleasePublicMapReservation, M2MM_ReleasePublicMapReservation>({
+    name: "PublicMapHost.ReleaseReservation",
+    requestCode: MsgCode.MM2M_ReleasePublicMapReservation,
+    responseCode: MsgCode.M2MM_ReleasePublicMapReservation,
+    requestCodec: MM2M_ReleasePublicMapReservationCodec,
+    responseCodec: M2MM_ReleasePublicMapReservationCodec,
   }),
   Status: defineRpc<MM2M_PublicMapStatus, M2MM_PublicMapStatus>({
     name: "PublicMapHost.Status",
@@ -1005,6 +1027,7 @@ export const AllRpcDescriptors = [
   PublicMapProtocol.Acquire,
   PublicMapProtocol.List,
   PublicMapHostProtocol.Reserve,
+  PublicMapHostProtocol.ReleaseReservation,
   PublicMapHostProtocol.Status,
   MapHostControlProtocol.DynamicMapDisposed,
   MapTransferProtocol.Prepare,
@@ -1066,4 +1089,5 @@ export const AllRpcDescriptors = [
   GateProtocol.LogoutCharacter,
   MapProtocol.CancelSkill,
   MapProtocol.InvokeUnitAction,
+  GateProtocol.SyncPartyShard,
 ] as const;

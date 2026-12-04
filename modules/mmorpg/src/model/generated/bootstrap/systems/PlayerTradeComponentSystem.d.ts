@@ -12,6 +12,7 @@ declare module "../../../trade/PlayerTradeComponent" {
     Cancel(player: PlayerUnit, tradeId: string): Promise<void>;
     GetSnapshot(player: PlayerUnit): PlayerTradeSnapshot | undefined;
     RequireCanLeave(player: PlayerUnit): void;
+    PrepareSeamlessLeave(player: PlayerUnit): void;
     PlayerLeaving(player: PlayerUnit): void;
     Update1Hz(): void;
   }

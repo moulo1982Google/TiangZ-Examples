@@ -38,6 +38,7 @@ export class GatePlayerRoute {
   map?: GatePlayerMapLocation;
   offlineReason?: string;
   nextOfflineRetryAtMs = 0;
+  supportsSeamlessHandoff = false;
   private offlineRetryAttempts = 0;
 
   constructor(

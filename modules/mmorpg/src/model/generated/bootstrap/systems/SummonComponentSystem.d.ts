@@ -6,7 +6,8 @@ declare module "../../../summon/SummonComponent" {
   interface SummonComponent {
     SummonOwnedUnit(owner: SummonOwnerUnit, request: SummonOwnedUnitRequest): SummonedUnit;
     CaptureOwnedState(owner: PlayerUnit): readonly OwnedSummonTransferState[];
-    RestoreOwnedState(owner: PlayerUnit, states: readonly OwnedSummonTransferState[]): readonly SummonedUnit[];
+    RestoreOwnedState(owner: PlayerUnit, states: readonly OwnedSummonTransferState[], deferAoiAttach?: boolean): readonly SummonedUnit[];
+    ActivatePreparedOwnedUnits(owner: PlayerUnit): readonly import("../../../public").AoiVisibilityDelta[];
     DismissOwnedUnit(owner: SummonOwnerUnit, ownershipSlot: number): boolean;
     GetOwnedUnit(owner: SummonOwnerUnit, ownershipSlot: number): SummonedUnit | undefined;
     Get(summonUnitId: number): SummonedUnit | undefined;

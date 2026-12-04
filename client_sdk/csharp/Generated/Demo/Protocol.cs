@@ -12,7 +12,7 @@ namespace TiangZ.Client.Generated.Demo
 
 public static class ProtocolFingerprint
 {
-    public const string Value = "1aad2e7795fe34413112d5e93fa860595df7b52d0e3ea0580db643a122d5f278";
+    public const string Value = "c9bb205faed79ff7ee6a5bd36676c46cc821e386035597d1d5ea0425f5591869";
 }
 
 public static class MsgCode
@@ -25,6 +25,7 @@ public static class MsgCode
     public const ushort C2G_LogoutCharacter = 10106;
     public const ushort C2G_MapSnapshotReady = 10029;
     public const ushort C2G_Ping = 10024;
+    public const ushort C2G_SyncPartyShard = 10117;
     public const ushort C2M_AcceptQuest = 10052;
     public const ushort C2M_AttackMonster = 10042;
     public const ushort C2M_BuyNpcShopItem = 10070;
@@ -89,10 +90,12 @@ public static class MsgCode
     public const ushort G2C_PlayerTradeInvite = 10084;
     public const ushort G2C_ProgressionChanged = 10087;
     public const ushort G2C_QuestProgress = 10056;
+    public const ushort G2C_SeamlessZoneHandoff = 10116;
     public const ushort G2C_SessionReplaced = 10061;
     public const ushort G2C_SkillCastState = 10049;
     public const ushort G2C_SkillImpact = 10051;
     public const ushort G2C_SkillProjectile = 10050;
+    public const ushort G2C_SyncPartyShard = 10118;
     public const ushort G2C_UnitPresentation = 10093;
     public const ushort M2C_AcceptQuest = 10053;
     public const ushort M2C_AttackMonster = 10043;
@@ -202,6 +205,7 @@ public sealed class C2G_LoginGate : IRpcRequest
     public string? Account { get; set; }
     public string? Token { get; set; }
     public ulong CharacterId { get; set; }
+    public bool SupportsSeamlessHandoff { get; set; }
     public uint RpcId { get; set; }
 }
 
@@ -214,11 +218,18 @@ public sealed class C2G_LogoutCharacter : IRpcRequest
 public sealed class C2G_MapSnapshotReady : IRpcRequest
 {
     public uint UnitId { get; set; }
+    public ulong ExpectedMapInstanceId { get; set; }
     public uint RpcId { get; set; }
 }
 
 public sealed class C2G_Ping : IRpcRequest
 {
+    public uint RpcId { get; set; }
+}
+
+public sealed class C2G_SyncPartyShard : IRpcRequest
+{
+    public string? PartyNamespace { get; set; }
     public uint RpcId { get; set; }
 }
 
@@ -610,6 +621,12 @@ public sealed class G2C_EnterMap : IRpcResponse
     public List<uint> KnownSkillIds { get; set; } = new List<uint>();
     public List<UnitNumericDelta> Numerics { get; set; } = new List<UnitNumericDelta>();
     public List<SkillProficiencySnapshot> Proficiencies { get; set; } = new List<SkillProficiencySnapshot>();
+    public uint WorldId { get; set; }
+    public float ZoneOriginX { get; set; }
+    public float ZoneOriginY { get; set; }
+    public float ZoneOriginZ { get; set; }
+    public uint ChannelId { get; set; }
+    public uint ServerTick { get; set; }
     public uint RpcId { get; set; }
     public uint Error { get; set; }
     public string? Message { get; set; }
@@ -756,6 +773,35 @@ public sealed class G2C_QuestProgress
     public List<QuestSnapshot> Quests { get; set; } = new List<QuestSnapshot>();
 }
 
+public sealed class G2C_SeamlessZoneHandoff
+{
+    public uint HandoffEpoch { get; set; }
+    public uint WorldId { get; set; }
+    public string? MapService { get; set; }
+    public uint MapId { get; set; }
+    public ulong MapInstanceId { get; set; }
+    public uint ChannelId { get; set; }
+    public uint UnitId { get; set; }
+    public float ZoneOriginX { get; set; }
+    public float ZoneOriginY { get; set; }
+    public float ZoneOriginZ { get; set; }
+    public float X { get; set; }
+    public float Y { get; set; }
+    public float Z { get; set; }
+    public float Yaw { get; set; }
+    public int DeltaCellX { get; set; }
+    public int DeltaCellZ { get; set; }
+    public uint ServerTick { get; set; }
+    public uint MovementSequence { get; set; }
+    public uint FixedUpdateMs { get; set; }
+    public uint SpatialMode { get; set; }
+    public string? NavigationVersion { get; set; }
+    public string? NavigationHash { get; set; }
+    public uint WidthCells { get; set; }
+    public uint DepthCells { get; set; }
+    public float CellSizeMeters { get; set; }
+}
+
 public sealed class G2C_SessionReplaced
 {
     public uint ReasonCode { get; set; }
@@ -799,6 +845,16 @@ public sealed class G2C_SkillProjectile
     public uint TargetUnitId { get; set; }
     public ulong LaunchedAtMs { get; set; }
     public ulong ImpactAtMs { get; set; }
+}
+
+public sealed class G2C_SyncPartyShard : IRpcResponse
+{
+    public bool Switched { get; set; }
+    public ulong MapInstanceId { get; set; }
+    public uint ChannelId { get; set; }
+    public uint RpcId { get; set; }
+    public uint Error { get; set; }
+    public string? Message { get; set; }
 }
 
 public sealed class G2C_UnitPresentation
@@ -1219,6 +1275,7 @@ public sealed class MapEntitySnapshot
     public uint RuntimeProfileRevision { get; set; }
     public uint OwnedUnitReaction { get; set; }
     public List<uint> AutoCastAbilityIds { get; set; } = new List<uint>();
+    public bool IsVisualMirror { get; set; }
 }
 
 public sealed class NavigationMovementState
@@ -1786,6 +1843,9 @@ public static class C2G_LoginGateCodec
                 case 3 when tag.WireType == 0:
                     value.CharacterId = reader.ReadUInt64();
                     break;
+                case 4 when tag.WireType == 0:
+                    value.SupportsSeamlessHandoff = reader.ReadBool();
+                    break;
                 case 90 when tag.WireType == 0:
                     value.RpcId = reader.ReadUInt32();
                     break;
@@ -1803,6 +1863,7 @@ public static class C2G_LoginGateCodec
         if (!string.IsNullOrEmpty(value.Account)) writer.WriteString(1, value.Account);
         if (!string.IsNullOrEmpty(value.Token)) writer.WriteString(2, value.Token);
         if (value.CharacterId != 0) writer.WriteUInt64(3, value.CharacterId);
+        if (value.SupportsSeamlessHandoff) writer.WriteBool(4, value.SupportsSeamlessHandoff);
         if (value.RpcId != 0) writer.WriteUInt32(90, value.RpcId);
         return writer.ToArray();
     }
@@ -1856,6 +1917,9 @@ public static class C2G_MapSnapshotReadyCodec
                 case 1 when tag.WireType == 0:
                     value.UnitId = reader.ReadUInt32();
                     break;
+                case 2 when tag.WireType == 0:
+                    value.ExpectedMapInstanceId = reader.ReadUInt64();
+                    break;
                 case 90 when tag.WireType == 0:
                     value.RpcId = reader.ReadUInt32();
                     break;
@@ -1871,6 +1935,7 @@ public static class C2G_MapSnapshotReadyCodec
     {
         var writer = new BinaryWriter();
         if (value.UnitId != 0) writer.WriteUInt32(1, value.UnitId);
+        if (value.ExpectedMapInstanceId != 0) writer.WriteUInt64(2, value.ExpectedMapInstanceId);
         if (value.RpcId != 0) writer.WriteUInt32(90, value.RpcId);
         return writer.ToArray();
     }
@@ -1901,6 +1966,40 @@ public static class C2G_PingCodec
     public static byte[] Encode(C2G_Ping value)
     {
         var writer = new BinaryWriter();
+        if (value.RpcId != 0) writer.WriteUInt32(90, value.RpcId);
+        return writer.ToArray();
+    }
+}
+
+public static class C2G_SyncPartyShardCodec
+{
+    public static C2G_SyncPartyShard Decode(byte[] payload)
+    {
+        var reader = new BinaryReader(payload);
+        var value = new C2G_SyncPartyShard();
+        while (!reader.EndOfMessage)
+        {
+            var tag = reader.ReadTag();
+            switch (tag.FieldNumber)
+            {
+                case 1 when tag.WireType == 2:
+                    value.PartyNamespace = reader.ReadString();
+                    break;
+                case 90 when tag.WireType == 0:
+                    value.RpcId = reader.ReadUInt32();
+                    break;
+                default:
+                    reader.Skip(tag.WireType);
+                    break;
+            }
+        }
+        return value;
+    }
+
+    public static byte[] Encode(C2G_SyncPartyShard value)
+    {
+        var writer = new BinaryWriter();
+        if (!string.IsNullOrEmpty(value.PartyNamespace)) writer.WriteString(1, value.PartyNamespace);
         if (value.RpcId != 0) writer.WriteUInt32(90, value.RpcId);
         return writer.ToArray();
     }
@@ -3918,6 +4017,24 @@ public static class G2C_EnterMapCodec
                 case 21 when tag.WireType == 2:
                     value.Proficiencies.Add(SkillProficiencySnapshotCodec.Decode(reader.ReadBytes()));
                     break;
+                case 22 when tag.WireType == 0:
+                    value.WorldId = reader.ReadUInt32();
+                    break;
+                case 23 when tag.WireType == 5:
+                    value.ZoneOriginX = reader.ReadFloat();
+                    break;
+                case 24 when tag.WireType == 5:
+                    value.ZoneOriginY = reader.ReadFloat();
+                    break;
+                case 25 when tag.WireType == 5:
+                    value.ZoneOriginZ = reader.ReadFloat();
+                    break;
+                case 26 when tag.WireType == 0:
+                    value.ChannelId = reader.ReadUInt32();
+                    break;
+                case 27 when tag.WireType == 0:
+                    value.ServerTick = reader.ReadUInt32();
+                    break;
                 case 90 when tag.WireType == 0:
                     value.RpcId = reader.ReadUInt32();
                     break;
@@ -3980,6 +4097,12 @@ public static class G2C_EnterMapCodec
         {
             writer.WriteMessage(21, item == null ? null : SkillProficiencySnapshotCodec.Encode(item));
         }
+        if (value.WorldId != 0) writer.WriteUInt32(22, value.WorldId);
+        if (value.ZoneOriginX != 0) writer.WriteFloat(23, value.ZoneOriginX);
+        if (value.ZoneOriginY != 0) writer.WriteFloat(24, value.ZoneOriginY);
+        if (value.ZoneOriginZ != 0) writer.WriteFloat(25, value.ZoneOriginZ);
+        if (value.ChannelId != 0) writer.WriteUInt32(26, value.ChannelId);
+        if (value.ServerTick != 0) writer.WriteUInt32(27, value.ServerTick);
         if (value.RpcId != 0) writer.WriteUInt32(90, value.RpcId);
         if (value.Error != 0) writer.WriteUInt32(91, value.Error);
         if (!string.IsNullOrEmpty(value.Message)) writer.WriteString(92, value.Message);
@@ -4769,6 +4892,132 @@ public static class G2C_QuestProgressCodec
     }
 }
 
+public static class G2C_SeamlessZoneHandoffCodec
+{
+    public static G2C_SeamlessZoneHandoff Decode(byte[] payload)
+    {
+        var reader = new BinaryReader(payload);
+        var value = new G2C_SeamlessZoneHandoff();
+        while (!reader.EndOfMessage)
+        {
+            var tag = reader.ReadTag();
+            switch (tag.FieldNumber)
+            {
+                case 1 when tag.WireType == 0:
+                    value.HandoffEpoch = reader.ReadUInt32();
+                    break;
+                case 2 when tag.WireType == 0:
+                    value.WorldId = reader.ReadUInt32();
+                    break;
+                case 3 when tag.WireType == 2:
+                    value.MapService = reader.ReadString();
+                    break;
+                case 4 when tag.WireType == 0:
+                    value.MapId = reader.ReadUInt32();
+                    break;
+                case 5 when tag.WireType == 0:
+                    value.MapInstanceId = reader.ReadUInt64();
+                    break;
+                case 6 when tag.WireType == 0:
+                    value.ChannelId = reader.ReadUInt32();
+                    break;
+                case 7 when tag.WireType == 0:
+                    value.UnitId = reader.ReadUInt32();
+                    break;
+                case 8 when tag.WireType == 5:
+                    value.ZoneOriginX = reader.ReadFloat();
+                    break;
+                case 9 when tag.WireType == 5:
+                    value.ZoneOriginY = reader.ReadFloat();
+                    break;
+                case 10 when tag.WireType == 5:
+                    value.ZoneOriginZ = reader.ReadFloat();
+                    break;
+                case 11 when tag.WireType == 5:
+                    value.X = reader.ReadFloat();
+                    break;
+                case 12 when tag.WireType == 5:
+                    value.Y = reader.ReadFloat();
+                    break;
+                case 13 when tag.WireType == 5:
+                    value.Z = reader.ReadFloat();
+                    break;
+                case 14 when tag.WireType == 5:
+                    value.Yaw = reader.ReadFloat();
+                    break;
+                case 15 when tag.WireType == 0:
+                    value.DeltaCellX = reader.ReadSInt32();
+                    break;
+                case 16 when tag.WireType == 0:
+                    value.DeltaCellZ = reader.ReadSInt32();
+                    break;
+                case 17 when tag.WireType == 0:
+                    value.ServerTick = reader.ReadUInt32();
+                    break;
+                case 18 when tag.WireType == 0:
+                    value.MovementSequence = reader.ReadUInt32();
+                    break;
+                case 19 when tag.WireType == 0:
+                    value.FixedUpdateMs = reader.ReadUInt32();
+                    break;
+                case 20 when tag.WireType == 0:
+                    value.SpatialMode = reader.ReadUInt32();
+                    break;
+                case 21 when tag.WireType == 2:
+                    value.NavigationVersion = reader.ReadString();
+                    break;
+                case 22 when tag.WireType == 2:
+                    value.NavigationHash = reader.ReadString();
+                    break;
+                case 23 when tag.WireType == 0:
+                    value.WidthCells = reader.ReadUInt32();
+                    break;
+                case 24 when tag.WireType == 0:
+                    value.DepthCells = reader.ReadUInt32();
+                    break;
+                case 25 when tag.WireType == 5:
+                    value.CellSizeMeters = reader.ReadFloat();
+                    break;
+                default:
+                    reader.Skip(tag.WireType);
+                    break;
+            }
+        }
+        return value;
+    }
+
+    public static byte[] Encode(G2C_SeamlessZoneHandoff value)
+    {
+        var writer = new BinaryWriter();
+        if (value.HandoffEpoch != 0) writer.WriteUInt32(1, value.HandoffEpoch);
+        if (value.WorldId != 0) writer.WriteUInt32(2, value.WorldId);
+        if (!string.IsNullOrEmpty(value.MapService)) writer.WriteString(3, value.MapService);
+        if (value.MapId != 0) writer.WriteUInt32(4, value.MapId);
+        if (value.MapInstanceId != 0) writer.WriteUInt64(5, value.MapInstanceId);
+        if (value.ChannelId != 0) writer.WriteUInt32(6, value.ChannelId);
+        if (value.UnitId != 0) writer.WriteUInt32(7, value.UnitId);
+        if (value.ZoneOriginX != 0) writer.WriteFloat(8, value.ZoneOriginX);
+        if (value.ZoneOriginY != 0) writer.WriteFloat(9, value.ZoneOriginY);
+        if (value.ZoneOriginZ != 0) writer.WriteFloat(10, value.ZoneOriginZ);
+        if (value.X != 0) writer.WriteFloat(11, value.X);
+        if (value.Y != 0) writer.WriteFloat(12, value.Y);
+        if (value.Z != 0) writer.WriteFloat(13, value.Z);
+        if (value.Yaw != 0) writer.WriteFloat(14, value.Yaw);
+        if (value.DeltaCellX != 0) writer.WriteSInt32(15, value.DeltaCellX);
+        if (value.DeltaCellZ != 0) writer.WriteSInt32(16, value.DeltaCellZ);
+        if (value.ServerTick != 0) writer.WriteUInt32(17, value.ServerTick);
+        if (value.MovementSequence != 0) writer.WriteUInt32(18, value.MovementSequence);
+        if (value.FixedUpdateMs != 0) writer.WriteUInt32(19, value.FixedUpdateMs);
+        if (value.SpatialMode != 0) writer.WriteUInt32(20, value.SpatialMode);
+        if (!string.IsNullOrEmpty(value.NavigationVersion)) writer.WriteString(21, value.NavigationVersion);
+        if (!string.IsNullOrEmpty(value.NavigationHash)) writer.WriteString(22, value.NavigationHash);
+        if (value.WidthCells != 0) writer.WriteUInt32(23, value.WidthCells);
+        if (value.DepthCells != 0) writer.WriteUInt32(24, value.DepthCells);
+        if (value.CellSizeMeters != 0) writer.WriteFloat(25, value.CellSizeMeters);
+        return writer.ToArray();
+    }
+}
+
 public static class G2C_SessionReplacedCodec
 {
     public static G2C_SessionReplaced Decode(byte[] payload)
@@ -4985,6 +5234,56 @@ public static class G2C_SkillProjectileCodec
         if (value.TargetUnitId != 0) writer.WriteUInt32(4, value.TargetUnitId);
         if (value.LaunchedAtMs != 0) writer.WriteUInt64(5, value.LaunchedAtMs);
         if (value.ImpactAtMs != 0) writer.WriteUInt64(6, value.ImpactAtMs);
+        return writer.ToArray();
+    }
+}
+
+public static class G2C_SyncPartyShardCodec
+{
+    public static G2C_SyncPartyShard Decode(byte[] payload)
+    {
+        var reader = new BinaryReader(payload);
+        var value = new G2C_SyncPartyShard();
+        while (!reader.EndOfMessage)
+        {
+            var tag = reader.ReadTag();
+            switch (tag.FieldNumber)
+            {
+                case 1 when tag.WireType == 0:
+                    value.Switched = reader.ReadBool();
+                    break;
+                case 2 when tag.WireType == 0:
+                    value.MapInstanceId = reader.ReadUInt64();
+                    break;
+                case 3 when tag.WireType == 0:
+                    value.ChannelId = reader.ReadUInt32();
+                    break;
+                case 90 when tag.WireType == 0:
+                    value.RpcId = reader.ReadUInt32();
+                    break;
+                case 91 when tag.WireType == 0:
+                    value.Error = reader.ReadUInt32();
+                    break;
+                case 92 when tag.WireType == 2:
+                    value.Message = reader.ReadString();
+                    break;
+                default:
+                    reader.Skip(tag.WireType);
+                    break;
+            }
+        }
+        return value;
+    }
+
+    public static byte[] Encode(G2C_SyncPartyShard value)
+    {
+        var writer = new BinaryWriter();
+        if (value.Switched) writer.WriteBool(1, value.Switched);
+        if (value.MapInstanceId != 0) writer.WriteUInt64(2, value.MapInstanceId);
+        if (value.ChannelId != 0) writer.WriteUInt32(3, value.ChannelId);
+        if (value.RpcId != 0) writer.WriteUInt32(90, value.RpcId);
+        if (value.Error != 0) writer.WriteUInt32(91, value.Error);
+        if (!string.IsNullOrEmpty(value.Message)) writer.WriteString(92, value.Message);
         return writer.ToArray();
     }
 }
@@ -7055,6 +7354,9 @@ public static class MapEntitySnapshotCodec
                 case 38 when tag.WireType == 0:
                     value.AutoCastAbilityIds.Add(reader.ReadUInt32());
                     break;
+                case 39 when tag.WireType == 0:
+                    value.IsVisualMirror = reader.ReadBool();
+                    break;
                 default:
                     reader.Skip(tag.WireType);
                     break;
@@ -7125,6 +7427,7 @@ public static class MapEntitySnapshotCodec
         {
             writer.WriteUInt32(38, item, true);
         }
+        if (value.IsVisualMirror) writer.WriteBool(39, value.IsVisualMirror);
         return writer.ToArray();
     }
 }
@@ -8219,6 +8522,11 @@ public static class GateProtocol
         C2G_PingCodec.Encode, G2C_PingCodec.Decode,
         static (request, rpcId) => request.RpcId = rpcId,
         static response => response.RpcId, static response => response.Error, static response => response.Message);
+    public static readonly RpcDescriptor<C2G_SyncPartyShard, G2C_SyncPartyShard> SyncPartyShard = new(
+        "Gate.SyncPartyShard", MsgCode.C2G_SyncPartyShard, MsgCode.G2C_SyncPartyShard,
+        C2G_SyncPartyShardCodec.Encode, G2C_SyncPartyShardCodec.Decode,
+        static (request, rpcId) => request.RpcId = rpcId,
+        static response => response.RpcId, static response => response.Error, static response => response.Message);
 }
 
 public static class MapProtocol
@@ -8450,6 +8758,8 @@ public static class ClientMessages
         "Client.ProgressionChanged", MsgCode.G2C_ProgressionChanged, G2C_ProgressionChangedCodec.Encode, G2C_ProgressionChangedCodec.Decode);
     public static readonly MessageDescriptor<G2C_QuestProgress> QuestProgress = new(
         "Client.QuestProgress", MsgCode.G2C_QuestProgress, G2C_QuestProgressCodec.Encode, G2C_QuestProgressCodec.Decode);
+    public static readonly MessageDescriptor<G2C_SeamlessZoneHandoff> SeamlessZoneHandoff = new(
+        "Client.SeamlessZoneHandoff", MsgCode.G2C_SeamlessZoneHandoff, G2C_SeamlessZoneHandoffCodec.Encode, G2C_SeamlessZoneHandoffCodec.Decode);
     public static readonly MessageDescriptor<G2C_SessionReplaced> SessionReplaced = new(
         "Client.SessionReplaced", MsgCode.G2C_SessionReplaced, G2C_SessionReplacedCodec.Encode, G2C_SessionReplacedCodec.Decode);
     public static readonly MessageDescriptor<G2C_SkillCastState> SkillCastState = new(
@@ -8489,6 +8799,8 @@ public sealed class GateClient
         socket.CallAsync(GateProtocol.MapSnapshotReady, request, cancellationToken);
     public Task<G2C_Ping> PingAsync(C2G_Ping request, CancellationToken cancellationToken = default) =>
         socket.CallAsync(GateProtocol.Ping, request, cancellationToken);
+    public Task<G2C_SyncPartyShard> SyncPartyShardAsync(C2G_SyncPartyShard request, CancellationToken cancellationToken = default) =>
+        socket.CallAsync(GateProtocol.SyncPartyShard, request, cancellationToken);
 }
 
 public sealed class MapClient

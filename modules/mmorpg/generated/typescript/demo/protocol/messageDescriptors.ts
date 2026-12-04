@@ -43,6 +43,8 @@ import {
   G2C_ProgressionChangedCodec,
   G2C_QuestProgress,
   G2C_QuestProgressCodec,
+  G2C_SeamlessZoneHandoff,
+  G2C_SeamlessZoneHandoffCodec,
   G2C_SessionReplaced,
   G2C_SessionReplacedCodec,
   G2C_SkillCastState,
@@ -182,6 +184,11 @@ export const ClientMessages = {
     msgcode: MsgCode.G2C_UnitPresentation,
     codec: G2C_UnitPresentationCodec,
   }),
+  SeamlessZoneHandoff: defineMessage<G2C_SeamlessZoneHandoff>({
+    name: "Client.SeamlessZoneHandoff",
+    msgcode: MsgCode.G2C_SeamlessZoneHandoff,
+    codec: G2C_SeamlessZoneHandoffCodec,
+  }),
 };
 
 export const MapMessages = {
@@ -220,4 +227,5 @@ export const AllMessageDescriptors = [
   ClientMessages.SkillImpact,
   ClientMessages.CombatResult,
   ClientMessages.UnitPresentation,
+  ClientMessages.SeamlessZoneHandoff,
 ] as const;

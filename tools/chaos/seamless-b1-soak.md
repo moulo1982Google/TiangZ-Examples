@@ -1,0 +1,50 @@
+# 无缝大世界（Route B1）长稳压测与 220 机器隔离执行说明
+
+本套件专门验证 **无缝大世界 B1（2D `World 1: Map 1 <-> Map 2` + 3D `World 2: Map 100 <-> Map 101` + 动态分片 Sharding + 静默热切 SeamlessHandoff）** 在持续高并发跨界、分片扩缩容、断线重连与重登恢复下的长期稳定性与内存趋势。
+
+## 1. 持续核查的 9 项核心不变量
+
+1. **`handoff_epoch_monotonic`**：同一连接会话内 `G2C_SeamlessZoneHandoff.handoffEpoch` 严格单调递增，零重放、零回退。
+2. **`world_coord_continuity_no_snapback`**：每次跨区热切后世界坐标连续，无跳回出生点，且目标图初始 `G2C_AoiDelta` 严格排除观察者自身防二次回拉。
+3. **`movement_sequence_monotonicity`**：连续往返穿越边界（`sequence > 100+`）期间，2D `C2M_Move` 与 3D `C2M_NavigateInput` 序号连续递增不断流。
+4. **`dynamic_shard_split_and_directory_health`**：并发玩家超过 `softMaxPlayers = 2` 自动裂变出 `Shard #2+`，且预留席位无泄漏。
+5. **`unsynchronized_local_entity_rpc_rejection_guard`**：在收到 `G2C_SeamlessZoneHandoff` 后、发送 `C2G_MapSnapshotReady` 前的未同步窗口内，故意发送局部实体攻击请求必须被服务端安全拦截且零未捕获异常；同步后 `C2M_UseItem` 正常生效。
+6. **`mid_handoff_disconnect_and_reconnect_recovery`**：跨界前后主动物理断连并立即重连进图，`GATE_PLAYER_LOCK` 与 `Location` 正常收敛无死锁。
+7. **`cross_zone_logout_and_relogin_coordinate_recovery`**：在邻区（如 Zone 2）下线后传默认起始图 ID 重登，自动恢复至下线所在 Zone 的活跃分片与原世界坐标。
+8. **`legacy_client_coexistence`**：`supportsSeamlessHandoff = false` 的旧客户端与新客户端同区混跑互不干扰、不挂死。
+9. **`server_rss_theil_sen_trend_and_clean_shutdown`**：持续采样服务端进程 RSS（计算 `Theil-Sen` 每小时内存斜率），结束时 `shutdown` 全员零强杀退出（`exitCode === 0`）。
+
+## 2. 本机命令（安全边界：无参数默认仅输出计划）
+
+```powershell
+# 1) 仅打印计划（不启动任何进程）
+npm run soak:seamless
+
+# 2) 本机 25 秒隔离快速冒烟（临时目录 + 随机空闲回环端口）
+npm run soak:seamless -- --smoke
+
+# 3) 本机自定义时长运行（需显式确认字符串）
+npm run soak:seamless -- --run --seconds 1800 --players 24 --confirm run-isolated-seamless-b1-soak
+```
+
+## 3. 220 机器（`dbproxy-test` / `192.168.0.220`）完全隔离长稳流程
+
+> **安全红线**：`192.168.0.220` 上运行有 `goudao-gray-220-*` 等灰度容器。`seamless_220_soak.mjs` 强制使用 `--network none`（容器私有回环网络，**零宿主机端口占用、零外部容器接触**）并将全部构建与证据隔离在 `/sas/tiangz-b1-soak` 下。未经用户明确指令，不得执行 `--stage` / `--start`。
+
+```powershell
+# 1) 查看 220 执行计划（纯本地输出，不发 SSH）
+npm run soak:seamless:220
+
+# 2) 只读预检 220 环境（检查 SSH、/sas 剩余空间、tiangz-linux-builder 镜像与工具链）
+npm run soak:seamless:220 -- --check
+
+# 3) 同步代码并在 220 隔离容器内编译 Linux 制品（用户确认后执行）
+npm run soak:seamless:220 -- --stage --confirm stage-isolated-b1-soak-on-220
+
+# 4) 在 220 后台启动隔离长稳（例如 8 小时 / 24 并发玩家，用户确认后执行）
+npm run soak:seamless:220 -- --start --hours 8 --players 24 --confirm run-isolated-b1-soak-on-220
+
+# 5) 随时查看 220 长稳实时进度与汇总报告 / 优雅停止
+npm run soak:seamless:220 -- --status
+npm run soak:seamless:220 -- --stop
+```

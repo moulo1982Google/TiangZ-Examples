@@ -72,4 +72,7 @@ export const GameErrCode = {
   MapHostCapacity: 10071,
   MapAdmissionExpired: 10072,
   PublicMapUnavailable: 10073,
+  SeamlessHandoffAbortedByMovement: 10074,
+  SeamlessHandoffDeferredBusy: 10075,
+  SeamlessHandoffInCombat: 10076,
 } as const;

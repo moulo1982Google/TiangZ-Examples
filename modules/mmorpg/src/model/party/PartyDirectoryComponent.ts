@@ -39,6 +39,29 @@ export interface PartyDirectoryDomain {
 export class PartyDirectoryComponent extends Component {
   protected records: HostDbProxyRecords | undefined = undefined;
   protected readonly domains = new Map<string, PartyDirectoryDomain>();
+
+  /** 只读查询角色所在队伍的成员列表与队长；供 MapManager 组队亲和选片使用，不修改队伍状态。 / Read-only lookup of party leader and member character IDs for MapManager party-affinity shard placement. */
+  MemberIdsOf(
+    characterId: bigint,
+    namespace?: string,
+  ): { readonly leaderId: bigint; readonly members: readonly bigint[] } | undefined {
+    const inspectDomain = (domain: PartyDirectoryDomain | undefined) => {
+      if (!domain) return undefined;
+      const partyId = domain.membership.get(characterId);
+      if (!partyId) return undefined;
+      const party = domain.parties.get(partyId);
+      if (!party) return undefined;
+      return { leaderId: party.leaderId, members: [...party.members] };
+    };
+    if (namespace) return inspectDomain(this.domains.get(namespace));
+    const preferred = inspectDomain(this.domains.get("org.tiangz.mmorpg"));
+    if (preferred) return preferred;
+    for (const domain of this.domains.values()) {
+      const found = inspectDomain(domain);
+      if (found) return found;
+    }
+    return undefined;
+  }
 }
 export interface PartyDirectoryComponent {
   /** Factory中注册独立策略；同namespace不可覆盖。 / Registers an immutable namespace policy at the Factory boundary. */

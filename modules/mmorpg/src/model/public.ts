@@ -536,5 +536,38 @@ export { MapLifecycleEvents, type BeforeMapDisposeEvent } from "./map/MapLifecyc
 export { BuffEvents, type BuffTickEvent, type BuffTickResolvedEvent } from "./buff/BuffEvents";
 
 export { LoadPartyCommitView } from "./party/PartyCommitView";
+export {
+  WORLD_TOPOLOGY_PACK_ID,
+  WORLD_TOPOLOGY_OWNER,
+  DEFAULT_ZONE_EXIT_MARGIN_METERS,
+  DEFAULT_ZONE_COMBAT_EXIT_MARGIN_METERS,
+  DEFAULT_ZONE_COMBAT_GRACE_HOLD_MS,
+  DEFAULT_ZONE_COMBAT_GRACE_MAX_MS,
+  DEFAULT_ZONE_SAFETY_BUFFER_METERS,
+  DEFAULT_ZONE_TRANSITION_CLEARANCE_METERS,
+  DEFAULT_ZONE_HANDOFF_RETRY_COOLDOWN_MS,
+  ComputeGrid2DPhysicalWorldBounds,
+  ValidateWorldTopologyPayload,
+  ResolveWorldTopologyPack,
+  WorldZoneTopology,
+  ZoneBoundaryHandoffTracker,
+  WorldTopologyRegistry,
+  type WorldBounds2D,
+  type WorldZoneDefinitionInput,
+  type WorldZoneDefinition,
+  type WorldZoneAdjacentEdge,
+  type ZoneContentClearancePoint,
+  type ZoneSpatialCheckInput,
+  type WorldPoint3D,
+  type ZoneBoundaryCrossing,
+  type WorldTopologyCustomMapInput,
+  type WorldTopologyPackPayload,
+  type ResolvedWorldTopologyPack,
+} from "./world/WorldZoneTopology";
+export {
+  DEFAULT_ENGAGEMENT_TTL_MS,
+  RecentEngagementComponent,
+  type RecentEngagementTransferState,
+} from "./world/RecentEngagementComponent";
 export * from "./generated/server/bench/protocol/messages";
 export * from "./generated/server/bench/protocol/rpcs";

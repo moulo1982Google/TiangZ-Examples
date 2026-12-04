@@ -100,6 +100,8 @@ message C2G_LoginGate // IRequest
   string account = 1;
   string token = 2;
   optional uint64 character_id = 3;
+  // 客户端能力协商：声明支持无读条跨Zone静默热切（G2C_SeamlessZoneHandoff）；未声明时服务端自动降级标准重同步。
+  optional bool supports_seamless_handoff = 4;
 }
 
 message G2C_LoginGate // IResponse
@@ -140,6 +142,12 @@ message G2C_EnterMap // IResponse
   repeated uint32 known_skill_ids = 19;
   repeated UnitNumericDelta numerics = 20;
   repeated SkillProficiencySnapshot proficiencies = 21;
+  optional uint32 world_id = 22;
+  optional float zone_origin_x = 23;
+  optional float zone_origin_y = 24;
+  optional float zone_origin_z = 25;
+  optional uint32 channel_id = 26;
+  optional uint32 server_tick = 27;
 }
 
 //ResponseType G2C_EnterStarterDungeon
@@ -216,6 +224,8 @@ message G2C_SessionReplaced // IMessage
 message C2G_MapSnapshotReady // IRequest
 {
   uint32 unit_id = 1;
+  // 无缝热切确认目标地图实例；旧实例迟到确认将被安全忽略。
+  optional uint64 expected_map_instance_id = 2;
 }
 
 message G2C_MapSnapshotReady // IResponse
@@ -419,7 +429,7 @@ message M2C_UseItem // IActorLocationResponse
 
 //ResponseType M2C_AttackMonster
 // 简单怪物演示的攻击入口；伤害结算在地图的MonsterComponent中完成。
-// @ets.msg protocol=Map method=AttackMonster duringTransfer=queue
+// @ets.msg protocol=Map method=AttackMonster duringTransfer=reject
 message C2M_AttackMonster // IActorLocationRequest
 {
   uint32 monster_id = 1;
@@ -439,7 +449,7 @@ message M2C_AttackMonster // IActorLocationResponse
 //ResponseType M2C_LootMonster
 // 摸取已经死亡的怪物尸体；服务端先提交背包事务，再返回受影响的堆叠。
 // Loots a dead monster corpse. The server commits the inventory transaction before returning affected stacks.
-// @ets.msg protocol=Map method=LootMonster duringTransfer=queue
+// @ets.msg protocol=Map method=LootMonster duringTransfer=reject
 message C2M_LootMonster // IActorLocationRequest
 {
   uint32 monster_id = 1;
@@ -470,7 +480,7 @@ message M2C_LootMonster // IActorLocationResponse
 //ResponseType M2C_InspectLootMonster
 // 只查看死亡尸体，不改变掉落归属、不创建ItemId，也不提交数据库事务。
 // Inspecting a dead corpse changes no ownership, creates no ItemId, and commits no database transaction.
-// @ets.msg protocol=Map method=InspectLootMonster duringTransfer=queue
+// @ets.msg protocol=Map method=InspectLootMonster duringTransfer=reject
 message C2M_InspectLootMonster // IActorLocationRequest
 {
   uint32 monster_id = 1;
@@ -486,7 +496,7 @@ message M2C_InspectLootMonster // IActorLocationResponse
 // 打开商店只读取地图内NPC、当前玩家金币和私有背包快照，不修改背包；购买与出售分别使用独立事务。
 // Opening a shop reads the map NPC, current gold, and a private authoritative inventory snapshot; it does not mutate inventory.
 // Buying and selling use separate idempotent transactions.
-// @ets.msg protocol=Map method=OpenNpcShop duringTransfer=queue
+// @ets.msg protocol=Map method=OpenNpcShop duringTransfer=reject
 message C2M_OpenNpcShop // IActorLocationRequest
 {
   uint32 npc_unit_id = 1;
@@ -506,7 +516,7 @@ message M2C_OpenNpcShop // IActorLocationResponse
 // 商店购买先提交金币扣除和道具增加，再向客户端返回成功；重试必须复用operation_id。
 // Shop purchase commits the gold debit and item grant before success is returned.
 // Retries must reuse operation_id.
-// @ets.msg protocol=Map method=BuyNpcShopItem duringTransfer=queue
+// @ets.msg protocol=Map method=BuyNpcShopItem duringTransfer=reject
 message C2M_BuyNpcShopItem // IActorLocationRequest
 {
   uint32 npc_unit_id = 1;
@@ -530,7 +540,7 @@ message M2C_BuyNpcShopItem // IActorLocationResponse
 // 出售只允许商店明确支持的物品；提交成功后从背包移除并增加金币。
 // Selling accepts only explicitly supported shop items; successful commit removes
 // the inventory amount and adds gold.
-// @ets.msg protocol=Map method=SellItem duringTransfer=queue
+// @ets.msg protocol=Map method=SellItem duringTransfer=reject
 message C2M_SellItem // IActorLocationRequest
 {
   uint32 npc_unit_id = 1;
@@ -553,7 +563,7 @@ message M2C_SellItem // IActorLocationResponse
 //ResponseType M2C_RepairItems
 // 修理在一个幂等事务中提交耐久与金币；item_id 为 0 时修理所有受损物品。
 // Repair commits durability and gold in one idempotent transaction; item_id zero repairs every damaged item.
-// @ets.msg protocol=Map method=RepairItems duringTransfer=queue
+// @ets.msg protocol=Map method=RepairItems duringTransfer=reject
 message C2M_RepairItems // IActorLocationRequest
 {
   uint32 npc_unit_id = 1;
@@ -734,7 +744,7 @@ message G2C_ItemChanged // IMessage
 
 //ResponseType M2C_UseInteractable
 // 可交互物体使用进入PlayerUnit有序mailbox；operation_id在断线重试中保持不变。
-// @ets.msg protocol=Map method=UseInteractable duringTransfer=queue
+// @ets.msg protocol=Map method=UseInteractable duringTransfer=reject
 message C2M_UseInteractable // IActorLocationRequest
 {
   uint32 interactable_unit_id = 1;
@@ -752,7 +762,7 @@ message M2C_UseInteractable // IActorLocationResponse
 
 //ResponseType M2C_AcceptQuest
 // 接取属于不可重复的玩家事实，进入PlayerUnit有序mailbox。
-// @ets.msg protocol=Map method=AcceptQuest duringTransfer=queue
+// @ets.msg protocol=Map method=AcceptQuest duringTransfer=reject
 message C2M_AcceptQuest // IActorLocationRequest
 {
   uint32 quest_config_id = 1;
@@ -769,7 +779,7 @@ message M2C_AcceptQuest // IActorLocationResponse
 
 //ResponseType M2C_CompleteQuest
 // 领奖与移除进行中任务在同一同步调用栈提交，重复请求必须失败且不得重复发奖。
-// @ets.msg protocol=Map method=CompleteQuest duringTransfer=queue
+// @ets.msg protocol=Map method=CompleteQuest duringTransfer=reject
 message C2M_CompleteQuest // IActorLocationRequest
 {
   uint32 quest_config_id = 1;
@@ -795,7 +805,7 @@ message M2C_CompleteQuest // IActorLocationResponse
 
 //ResponseType M2C_TriggerNpcInteraction
 // 外部游戏适配器在已验证的NPC选项提交后发布中立内容事实；它只排队内容表现，不修改任务、物品或玩家状态。
-// @ets.msg protocol=Map method=TriggerNpcInteraction duringTransfer=queue
+// @ets.msg protocol=Map method=TriggerNpcInteraction duringTransfer=reject
 message C2M_TriggerNpcInteraction // IActorLocationRequest
 {
   uint32 npc_unit_id = 1;
@@ -810,7 +820,7 @@ message M2C_TriggerNpcInteraction // IActorLocationResponse
 
 //ResponseType M2C_TriggerMonsterSignal
 // 外部游戏适配器将已解码的模块私有信号提交给当前可见的存活怪物；Core不解释信号编号。
-// @ets.msg protocol=Map method=TriggerMonsterSignal duringTransfer=queue
+// @ets.msg protocol=Map method=TriggerMonsterSignal duringTransfer=reject
 message C2M_TriggerMonsterSignal // IActorLocationRequest
 {
   uint32 monster_unit_id = 1;
@@ -1082,4 +1092,50 @@ message C2M_InvokeUnitAction // IActorLocationRequest
 message M2C_InvokeUnitAction // IActorLocationResponse
 {
   bytes payload = 1;
+}
+
+// 服务端驱动的无读条跨Zone/原地切分片静默热切通知；客户端保留自身与地形，仅重锚定原点/serverTick 并清理非自身旧图实体。
+// @ets.msg protocol=Client method=SeamlessZoneHandoff
+message G2C_SeamlessZoneHandoff // IMessage
+{
+  uint32 handoff_epoch = 1;
+  uint32 world_id = 2;
+  string map_service = 3;
+  uint32 map_id = 4;
+  uint64 map_instance_id = 5;
+  uint32 channel_id = 6;
+  uint32 unit_id = 7;
+  float zone_origin_x = 8;
+  float zone_origin_y = 9;
+  float zone_origin_z = 10;
+  float x = 11;
+  float y = 12;
+  float z = 13;
+  float yaw = 14;
+  sint32 delta_cell_x = 15;
+  sint32 delta_cell_z = 16;
+  uint32 server_tick = 17;
+  uint32 movement_sequence = 18;
+  uint32 fixed_update_ms = 19;
+  uint32 spatial_mode = 20;
+  string navigation_version = 21;
+  string navigation_hash = 22;
+  uint32 width_cells = 23;
+  uint32 depth_cells = 24;
+  float cell_size_meters = 25;
+}
+
+//ResponseType G2C_SyncPartyShard
+// 非战斗态原地无感切换至队长所在同区域分片。
+// @ets.msg protocol=Gate method=SyncPartyShard
+message C2G_SyncPartyShard // IRequest
+{
+  string party_namespace = 1;
+}
+
+message G2C_SyncPartyShard // IResponse
+{
+  bool switched = 1;
+  uint64 map_instance_id = 2;
+  uint32 channel_id = 3;
 }

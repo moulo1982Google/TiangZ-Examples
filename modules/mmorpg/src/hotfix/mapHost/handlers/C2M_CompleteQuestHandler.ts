@@ -5,6 +5,7 @@ import { unitRpcHandler, type UnitRpcHandler } from "#tiangz/model";
 @unitRpcHandler(PlayerUnit, MapProtocol.CompleteQuest)
 export class C2M_CompleteQuestHandler implements UnitRpcHandler<PlayerUnit, C2M_CompleteQuest, M2C_CompleteQuest> {
   async handle(unit: PlayerUnit, request: C2M_CompleteQuest): Promise<M2C_CompleteQuest> {
+    unit.DomainScene()?.TryGetComponent?.(MapComponent)?.RequireClientViewSynchronized?.(unit);
     unit.DomainScene().GetComponent(NpcComponent).ValidateQuestTurnIn(
       unit,
       request.npcUnitId,

@@ -16,6 +16,7 @@ const C2G_LOGOUT_CHARACTER := 10106
 const C2G_MAP_CAPACITY_ENTER := 15010
 const C2G_MAP_SNAPSHOT_READY := 10029
 const C2G_PING := 10024
+const C2G_SYNC_PARTY_SHARD := 10117
 const C2M_ACCEPT_QUEST := 10052
 const C2M_ATTACK_MONSTER := 10042
 const C2M_BUY_NPC_SHOP_ITEM := 10070
@@ -85,10 +86,12 @@ const G2C_PLAYER_TRADE_CLOSED := 10086
 const G2C_PLAYER_TRADE_INVITE := 10084
 const G2C_PROGRESSION_CHANGED := 10087
 const G2C_QUEST_PROGRESS := 10056
+const G2C_SEAMLESS_ZONE_HANDOFF := 10116
 const G2C_SESSION_REPLACED := 10061
 const G2C_SKILL_CAST_STATE := 10049
 const G2C_SKILL_IMPACT := 10051
 const G2C_SKILL_PROJECTILE := 10050
+const G2C_SYNC_PARTY_SHARD := 10118
 const G2C_UNIT_PRESENTATION := 10093
 const G2M_CLAIM_STARTER_DUNGEON_ENTRY := 20062
 const G2M_ENTER_MAP := 20003
@@ -153,6 +156,7 @@ const M2G_MAP_READY := 20007
 const M2G_PLAYER_OFFLINE := 20020
 const M2G_QUERY_PLAYER_OFFLINE := 20071
 const M2G_REBIND_PLAYER_GATE := 20065
+const M2G_REQUEST_SEAMLESS_HANDOFF := 20086
 const M2G_SECOND_ENTER_MAP := 20018
 const M2G_TRANSFER_PLAYER := 20036
 const M2M_ABORT_PLAYER_TRANSFER := 20015
@@ -163,12 +167,14 @@ const M2M_PREPARE_PLAYER_TRANSFER := 20011
 const M2M_PREPARE_PLAYER_TRANSFER_RESPONSE := 20012
 const M2_MM_CREATE_ASSIGNED_DYNAMIC_MAP := 20059
 const M2_MM_PUBLIC_MAP_STATUS := 20079
+const M2_MM_RELEASE_PUBLIC_MAP_RESERVATION := 20085
 const M2_MM_RESERVE_PUBLIC_MAP := 20077
 const M2S_CREATE_DYNAMIC_MAP := 20048
 const M2S_DISPOSE_DYNAMIC_MAP := 20050
 const M2S_INSPECT_DYNAMIC_MAP := 20083
 const MM2_M_CREATE_ASSIGNED_DYNAMIC_MAP := 20058
 const MM2_M_PUBLIC_MAP_STATUS := 20078
+const MM2_M_RELEASE_PUBLIC_MAP_RESERVATION := 20084
 const MM2_M_RESERVE_PUBLIC_MAP := 20076
 const MM2_S_ACQUIRE_PUBLIC_MAP := 20073
 const MM2_S_DYNAMIC_MAP_DISPOSED := 20061
@@ -206,6 +212,7 @@ const S2_MM_DYNAMIC_MAP_DISPOSED := 20060
 const S2_MM_LIST_PUBLIC_MAPS := 20074
 const S2_MM_MAP_HOST_HEARTBEAT := 20056
 const S2_MM_PARTY_ACTION := 20080
+const S2_MM_RECORD_ZONE_CROSSING := 20087
 const S2_MM_REGISTER_MAP_HOST := 20054
 
 class ProtoReader:
@@ -845,11 +852,13 @@ static func encode_c2g_login_gate(value: Dictionary) -> PackedByteArray:
 		string_field(result, 2, String(value["token"]))
 	if value.has("character_id"):
 		varint_field(result, 3, int(value["character_id"]))
+	if value.has("supports_seamless_handoff"):
+		bool_field(result, 4, bool(value["supports_seamless_handoff"]))
 	return result
 
 static func decode_c2g_login_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "token": "", "character_id": 0}
+	var result := {"account": "", "token": "", "character_id": 0, "supports_seamless_handoff": false}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -866,6 +875,11 @@ static func decode_c2g_login_gate(payload: PackedByteArray) -> Dictionary:
 			3:
 				if tag.wire == 0:
 					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["supports_seamless_handoff"] = reader.boolean()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -954,17 +968,24 @@ static func encode_c2g_map_snapshot_ready(value: Dictionary) -> PackedByteArray:
 	var result := PackedByteArray()
 	if value.has("unit_id"):
 		varint_field(result, 1, int(value["unit_id"]))
+	if value.has("expected_map_instance_id"):
+		varint_field(result, 2, int(value["expected_map_instance_id"]))
 	return result
 
 static func decode_c2g_map_snapshot_ready(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"unit_id": 0}
+	var result := {"unit_id": 0, "expected_map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
 			1:
 				if tag.wire == 0:
 					result["unit_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["expected_map_instance_id"] = reader.uint64()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -986,6 +1007,32 @@ static func decode_c2g_ping(payload: PackedByteArray) -> Dictionary:
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
+			90:
+				if tag.wire == 0:
+					result["rpc_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
+static func encode_c2g_sync_party_shard(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("party_namespace"):
+		string_field(result, 1, String(value["party_namespace"]))
+	return result
+
+static func decode_c2g_sync_party_shard(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"party_namespace": ""}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 2:
+					result["party_namespace"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
 			90:
 				if tag.wire == 0:
 					result["rpc_id"] = reader.uint32()
@@ -2724,11 +2771,13 @@ static func encode_dynamic_map_assignment_snapshot(value: Dictionary) -> PackedB
 	if value.has("private_roster"):
 		if value["private_roster"] != null:
 			bytes_field(result, 6, encode_private_map_roster(value["private_roster"]))
+	if value.has("soft_max_players"):
+		varint_field(result, 7, int(value["soft_max_players"]))
 	return result
 
 static func decode_dynamic_map_assignment_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"request_id": "", "map_config_id": 0, "map_instance_id": 0, "channel_id": 0, "max_players": 0, "private_roster": null}
+	var result := {"request_id": "", "map_config_id": 0, "map_instance_id": 0, "channel_id": 0, "max_players": 0, "private_roster": null, "soft_max_players": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -2760,6 +2809,11 @@ static func decode_dynamic_map_assignment_snapshot(payload: PackedByteArray) -> 
 			6:
 				if tag.wire == 2:
 					result["private_roster"] = decode_private_map_roster(reader.bytes_value())
+				else:
+					reader.skip(tag.wire)
+			7:
+				if tag.wire == 0:
+					result["soft_max_players"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			_:
@@ -3105,11 +3159,23 @@ static func encode_g2c_enter_map(value: Dictionary) -> PackedByteArray:
 		bytes_field(result, 20, encode_unit_numeric_delta(item))
 	for item in value.get("proficiencies", []):
 		bytes_field(result, 21, encode_skill_proficiency_snapshot(item))
+	if value.has("world_id"):
+		varint_field(result, 22, int(value["world_id"]))
+	if value.has("zone_origin_x"):
+		float_field(result, 23, float(value["zone_origin_x"]))
+	if value.has("zone_origin_y"):
+		float_field(result, 24, float(value["zone_origin_y"]))
+	if value.has("zone_origin_z"):
+		float_field(result, 25, float(value["zone_origin_z"]))
+	if value.has("channel_id"):
+		varint_field(result, 26, int(value["channel_id"]))
+	if value.has("server_tick"):
+		varint_field(result, 27, int(value["server_tick"]))
 	return result
 
 static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "map_service": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_instance_id": 0, "spatial_mode": 0, "navigation_version": "", "navigation_hash": "", "quests": [], "completed_quest_config_ids": [], "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": []}
+	var result := {"account": "", "map_service": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_instance_id": 0, "spatial_mode": 0, "navigation_version": "", "navigation_hash": "", "quests": [], "completed_quest_config_ids": [], "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "world_id": 0, "zone_origin_x": 0.0, "zone_origin_y": 0.0, "zone_origin_z": 0.0, "channel_id": 0, "server_tick": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -3216,6 +3282,36 @@ static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 			21:
 				if tag.wire == 2:
 					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+				else:
+					reader.skip(tag.wire)
+			22:
+				if tag.wire == 0:
+					result["world_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			23:
+				if tag.wire == 5:
+					result["zone_origin_x"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			24:
+				if tag.wire == 5:
+					result["zone_origin_y"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			25:
+				if tag.wire == 5:
+					result["zone_origin_z"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			26:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			27:
+				if tag.wire == 0:
+					result["server_tick"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -3966,6 +4062,195 @@ static func decode_g2c_quest_progress(payload: PackedByteArray) -> Dictionary:
 				reader.skip(tag.wire)
 	return result
 
+static func encode_g2c_seamless_zone_handoff(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("handoff_epoch"):
+		varint_field(result, 1, int(value["handoff_epoch"]))
+	if value.has("world_id"):
+		varint_field(result, 2, int(value["world_id"]))
+	if value.has("map_service"):
+		string_field(result, 3, String(value["map_service"]))
+	if value.has("map_id"):
+		varint_field(result, 4, int(value["map_id"]))
+	if value.has("map_instance_id"):
+		varint_field(result, 5, int(value["map_instance_id"]))
+	if value.has("channel_id"):
+		varint_field(result, 6, int(value["channel_id"]))
+	if value.has("unit_id"):
+		varint_field(result, 7, int(value["unit_id"]))
+	if value.has("zone_origin_x"):
+		float_field(result, 8, float(value["zone_origin_x"]))
+	if value.has("zone_origin_y"):
+		float_field(result, 9, float(value["zone_origin_y"]))
+	if value.has("zone_origin_z"):
+		float_field(result, 10, float(value["zone_origin_z"]))
+	if value.has("x"):
+		float_field(result, 11, float(value["x"]))
+	if value.has("y"):
+		float_field(result, 12, float(value["y"]))
+	if value.has("z"):
+		float_field(result, 13, float(value["z"]))
+	if value.has("yaw"):
+		float_field(result, 14, float(value["yaw"]))
+	if value.has("delta_cell_x"):
+		sint32_field(result, 15, int(value["delta_cell_x"]))
+	if value.has("delta_cell_z"):
+		sint32_field(result, 16, int(value["delta_cell_z"]))
+	if value.has("server_tick"):
+		varint_field(result, 17, int(value["server_tick"]))
+	if value.has("movement_sequence"):
+		varint_field(result, 18, int(value["movement_sequence"]))
+	if value.has("fixed_update_ms"):
+		varint_field(result, 19, int(value["fixed_update_ms"]))
+	if value.has("spatial_mode"):
+		varint_field(result, 20, int(value["spatial_mode"]))
+	if value.has("navigation_version"):
+		string_field(result, 21, String(value["navigation_version"]))
+	if value.has("navigation_hash"):
+		string_field(result, 22, String(value["navigation_hash"]))
+	if value.has("width_cells"):
+		varint_field(result, 23, int(value["width_cells"]))
+	if value.has("depth_cells"):
+		varint_field(result, 24, int(value["depth_cells"]))
+	if value.has("cell_size_meters"):
+		float_field(result, 25, float(value["cell_size_meters"]))
+	return result
+
+static func decode_g2c_seamless_zone_handoff(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"handoff_epoch": 0, "world_id": 0, "map_service": "", "map_id": 0, "map_instance_id": 0, "channel_id": 0, "unit_id": 0, "zone_origin_x": 0.0, "zone_origin_y": 0.0, "zone_origin_z": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "delta_cell_x": 0, "delta_cell_z": 0, "server_tick": 0, "movement_sequence": 0, "fixed_update_ms": 0, "spatial_mode": 0, "navigation_version": "", "navigation_hash": "", "width_cells": 0, "depth_cells": 0, "cell_size_meters": 0.0}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["handoff_epoch"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["world_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 2:
+					result["map_service"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["map_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			5:
+				if tag.wire == 0:
+					result["map_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			6:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			7:
+				if tag.wire == 0:
+					result["unit_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			8:
+				if tag.wire == 5:
+					result["zone_origin_x"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			9:
+				if tag.wire == 5:
+					result["zone_origin_y"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			10:
+				if tag.wire == 5:
+					result["zone_origin_z"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			11:
+				if tag.wire == 5:
+					result["x"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			12:
+				if tag.wire == 5:
+					result["y"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			13:
+				if tag.wire == 5:
+					result["z"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			14:
+				if tag.wire == 5:
+					result["yaw"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			15:
+				if tag.wire == 0:
+					result["delta_cell_x"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			16:
+				if tag.wire == 0:
+					result["delta_cell_z"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			17:
+				if tag.wire == 0:
+					result["server_tick"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			18:
+				if tag.wire == 0:
+					result["movement_sequence"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			19:
+				if tag.wire == 0:
+					result["fixed_update_ms"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			20:
+				if tag.wire == 0:
+					result["spatial_mode"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			21:
+				if tag.wire == 2:
+					result["navigation_version"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			22:
+				if tag.wire == 2:
+					result["navigation_hash"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			23:
+				if tag.wire == 0:
+					result["width_cells"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			24:
+				if tag.wire == 0:
+					result["depth_cells"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			25:
+				if tag.wire == 5:
+					result["cell_size_meters"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
 static func encode_g2c_session_replaced(value: Dictionary) -> PackedByteArray:
 	var result := PackedByteArray()
 	if value.has("reason_code"):
@@ -4225,6 +4510,56 @@ static func decode_g2c_skill_projectile(payload: PackedByteArray) -> Dictionary:
 				reader.skip(tag.wire)
 	return result
 
+static func encode_g2c_sync_party_shard(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("switched"):
+		bool_field(result, 1, bool(value["switched"]))
+	if value.has("map_instance_id"):
+		varint_field(result, 2, int(value["map_instance_id"]))
+	if value.has("channel_id"):
+		varint_field(result, 3, int(value["channel_id"]))
+	return result
+
+static func decode_g2c_sync_party_shard(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"switched": false, "map_instance_id": 0, "channel_id": 0}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["switched"] = reader.boolean()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["map_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			90:
+				if tag.wire == 0:
+					result["rpc_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			91:
+				if tag.wire == 0:
+					result["error"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			92:
+				if tag.wire == 2:
+					result["message"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
 static func encode_g2c_unit_presentation(value: Dictionary) -> PackedByteArray:
 	var result := PackedByteArray()
 	if value.has("presentation_type"):
@@ -4425,11 +4760,15 @@ static func encode_g2m_initial_snapshot(value: Dictionary) -> PackedByteArray:
 		varint_field(result, 2, int(value["unit_id"]))
 	if value.has("character_id"):
 		varint_field(result, 3, int(value["character_id"]))
+	if value.has("expected_map_instance_id"):
+		varint_field(result, 4, int(value["expected_map_instance_id"]))
+	if value.has("seamless"):
+		bool_field(result, 5, bool(value["seamless"]))
 	return result
 
 static func decode_g2m_initial_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "unit_id": 0, "character_id": 0}
+	var result := {"account": "", "unit_id": 0, "character_id": 0, "expected_map_instance_id": 0, "seamless": false}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -4446,6 +4785,16 @@ static func decode_g2m_initial_snapshot(payload: PackedByteArray) -> Dictionary:
 			3:
 				if tag.wire == 0:
 					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["expected_map_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			5:
+				if tag.wire == 0:
+					result["seamless"] = reader.boolean()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -4748,11 +5097,19 @@ static func encode_g2m_transfer_player(value: Dictionary) -> PackedByteArray:
 		varint_field(result, 6, int(value["target_map_instance_id"]))
 	if value.has("character_id"):
 		varint_field(result, 7, int(value["character_id"]))
+	if value.has("seamless"):
+		bool_field(result, 8, bool(value["seamless"]))
+	if value.has("target_zone_map_id"):
+		varint_field(result, 9, int(value["target_zone_map_id"]))
+	if value.has("reservation_id"):
+		string_field(result, 10, String(value["reservation_id"]))
+	if value.has("in_place_shard_switch"):
+		bool_field(result, 11, bool(value["in_place_shard_switch"]))
 	return result
 
 static func decode_g2m_transfer_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "gate_name": "", "expected_location_revision": 0, "target_map_instance_id": 0, "character_id": 0}
+	var result := {"account": "", "gate_name": "", "expected_location_revision": 0, "target_map_instance_id": 0, "character_id": 0, "seamless": false, "target_zone_map_id": 0, "reservation_id": "", "in_place_shard_switch": false}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -4779,6 +5136,26 @@ static func decode_g2m_transfer_player(payload: PackedByteArray) -> Dictionary:
 			7:
 				if tag.wire == 0:
 					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			8:
+				if tag.wire == 0:
+					result["seamless"] = reader.boolean()
+				else:
+					reader.skip(tag.wire)
+			9:
+				if tag.wire == 0:
+					result["target_zone_map_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			10:
+				if tag.wire == 2:
+					result["reservation_id"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			11:
+				if tag.wire == 0:
+					result["in_place_shard_switch"] = reader.boolean()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7512,11 +7889,15 @@ static func encode_m2g_enter_map(value: Dictionary) -> PackedByteArray:
 		bytes_field(result, 19, encode_unit_numeric_delta(item))
 	for item in value.get("proficiencies", []):
 		bytes_field(result, 20, encode_skill_proficiency_snapshot(item))
+	if value.has("channel_id"):
+		varint_field(result, 21, int(value["channel_id"]))
+	if value.has("server_tick"):
+		varint_field(result, 22, int(value["server_tick"]))
 	return result
 
 static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "actor_instance_id": 0, "fixed_update_ms": 0, "items": [], "map_instance_id": 0, "location_revision": 0, "y": 0.0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": []}
+	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "actor_instance_id": 0, "fixed_update_ms": 0, "items": [], "map_instance_id": 0, "location_revision": 0, "y": 0.0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "channel_id": 0, "server_tick": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -7618,6 +7999,16 @@ static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 			20:
 				if tag.wire == 2:
 					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+				else:
+					reader.skip(tag.wire)
+			21:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			22:
+				if tag.wire == 0:
+					result["server_tick"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7902,6 +8293,83 @@ static func decode_m2g_rebind_player_gate(payload: PackedByteArray) -> Dictionar
 				reader.skip(tag.wire)
 	return result
 
+static func encode_m2g_request_seamless_handoff(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("character_id"):
+		varint_field(result, 1, int(value["character_id"]))
+	if value.has("unit_id"):
+		varint_field(result, 2, int(value["unit_id"]))
+	if value.has("source_map_instance_id"):
+		varint_field(result, 3, int(value["source_map_instance_id"]))
+	if value.has("source_actor_instance_id"):
+		varint_field(result, 4, int(value["source_actor_instance_id"]))
+	if value.has("gate_epoch"):
+		varint_field(result, 5, int(value["gate_epoch"]))
+	if value.has("world_id"):
+		varint_field(result, 6, int(value["world_id"]))
+	if value.has("target_zone_map_id"):
+		varint_field(result, 7, int(value["target_zone_map_id"]))
+	if value.has("chase_target_character_id"):
+		varint_field(result, 8, int(value["chase_target_character_id"]))
+	if value.has("party_namespace"):
+		string_field(result, 9, String(value["party_namespace"]))
+	return result
+
+static func decode_m2g_request_seamless_handoff(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"character_id": 0, "unit_id": 0, "source_map_instance_id": 0, "source_actor_instance_id": 0, "gate_epoch": 0, "world_id": 0, "target_zone_map_id": 0, "chase_target_character_id": 0, "party_namespace": ""}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["unit_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 0:
+					result["source_map_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["source_actor_instance_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			5:
+				if tag.wire == 0:
+					result["gate_epoch"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			6:
+				if tag.wire == 0:
+					result["world_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			7:
+				if tag.wire == 0:
+					result["target_zone_map_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			8:
+				if tag.wire == 0:
+					result["chase_target_character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			9:
+				if tag.wire == 2:
+					result["party_namespace"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
 static func encode_m2g_second_enter_map(value: Dictionary) -> PackedByteArray:
 	var result := PackedByteArray()
 	if value.has("account"):
@@ -7940,11 +8408,15 @@ static func encode_m2g_second_enter_map(value: Dictionary) -> PackedByteArray:
 		bytes_field(result, 17, encode_unit_numeric_delta(item))
 	for item in value.get("proficiencies", []):
 		bytes_field(result, 18, encode_skill_proficiency_snapshot(item))
+	if value.has("channel_id"):
+		varint_field(result, 19, int(value["channel_id"]))
+	if value.has("server_tick"):
+		varint_field(result, 20, int(value["server_tick"]))
 	return result
 
 static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_instance_id": 0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": []}
+	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_instance_id": 0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "channel_id": 0, "server_tick": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -8038,6 +8510,16 @@ static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
 				else:
 					reader.skip(tag.wire)
+			19:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			20:
+				if tag.wire == 0:
+					result["server_tick"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
 			90:
 				if tag.wire == 0:
 					result["rpc_id"] = reader.uint32()
@@ -8104,11 +8586,25 @@ static func encode_m2g_transfer_player(value: Dictionary) -> PackedByteArray:
 		bytes_field(result, 21, encode_unit_numeric_delta(item))
 	for item in value.get("proficiencies", []):
 		bytes_field(result, 22, encode_skill_proficiency_snapshot(item))
+	if value.has("yaw"):
+		float_field(result, 23, float(value["yaw"]))
+	if value.has("server_tick"):
+		varint_field(result, 24, int(value["server_tick"]))
+	if value.has("movement_sequence"):
+		varint_field(result, 25, int(value["movement_sequence"]))
+	if value.has("delta_cell_x"):
+		sint32_field(result, 26, int(value["delta_cell_x"]))
+	if value.has("delta_cell_z"):
+		sint32_field(result, 27, int(value["delta_cell_z"]))
+	if value.has("channel_id"):
+		varint_field(result, 28, int(value["channel_id"]))
+	if value.has("seamless"):
+		bool_field(result, 29, bool(value["seamless"]))
 	return result
 
 static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"account": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "unit_id": 0, "actor_instance_id": 0, "location_revision": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_host": null, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": []}
+	var result := {"account": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "unit_id": 0, "actor_instance_id": 0, "location_revision": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_host": null, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "yaw": 0.0, "server_tick": 0, "movement_sequence": 0, "delta_cell_x": 0, "delta_cell_z": 0, "channel_id": 0, "seamless": false}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -8220,6 +8716,41 @@ static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 			22:
 				if tag.wire == 2:
 					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+				else:
+					reader.skip(tag.wire)
+			23:
+				if tag.wire == 5:
+					result["yaw"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			24:
+				if tag.wire == 0:
+					result["server_tick"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			25:
+				if tag.wire == 0:
+					result["movement_sequence"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			26:
+				if tag.wire == 0:
+					result["delta_cell_x"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			27:
+				if tag.wire == 0:
+					result["delta_cell_z"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			28:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			29:
+				if tag.wire == 0:
+					result["seamless"] = reader.boolean()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -8374,11 +8905,19 @@ static func encode_m2m_commit_player_transfer_response(value: Dictionary) -> Pac
 		varint_field(result, 17, int(value["gold"]))
 	if value.has("owner_generation"):
 		varint_field(result, 18, int(value["owner_generation"]))
+	if value.has("yaw"):
+		float_field(result, 19, float(value["yaw"]))
+	if value.has("server_tick"):
+		varint_field(result, 20, int(value["server_tick"]))
+	if value.has("movement_sequence"):
+		varint_field(result, 21, int(value["movement_sequence"]))
+	if value.has("channel_id"):
+		varint_field(result, 22, int(value["channel_id"]))
 	return result
 
 static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"transfer_id": "", "newly_committed": false, "map_id": 0, "unit_id": 0, "actor_instance_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "map_host_name": "", "map_instance_id": 0, "y": 0.0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "owner_generation": 0}
+	var result := {"transfer_id": "", "newly_committed": false, "map_id": 0, "unit_id": 0, "actor_instance_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "map_host_name": "", "map_instance_id": 0, "y": 0.0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "owner_generation": 0, "yaw": 0.0, "server_tick": 0, "movement_sequence": 0, "channel_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -8470,6 +9009,26 @@ static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray)
 			18:
 				if tag.wire == 0:
 					result["owner_generation"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			19:
+				if tag.wire == 5:
+					result["yaw"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			20:
+				if tag.wire == 0:
+					result["server_tick"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			21:
+				if tag.wire == 0:
+					result["movement_sequence"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			22:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -8634,6 +9193,42 @@ static func decode_m2_mm_public_map_status(payload: PackedByteArray) -> Dictiona
 			3:
 				if tag.wire == 0:
 					result["reserved_count"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			90:
+				if tag.wire == 0:
+					result["rpc_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			91:
+				if tag.wire == 0:
+					result["error"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			92:
+				if tag.wire == 2:
+					result["message"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
+static func encode_m2_mm_release_public_map_reservation(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("released"):
+		bool_field(result, 1, bool(value["released"]))
+	return result
+
+static func decode_m2_mm_release_public_map_reservation(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"released": false}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["released"] = reader.boolean()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -8899,11 +9494,13 @@ static func encode_map_entity_snapshot(value: Dictionary) -> PackedByteArray:
 		varint_field(result, 37, int(value["owned_unit_reaction"]))
 	for item in value.get("auto_cast_ability_ids", []):
 		varint_field(result, 38, int(item), true)
+	if value.has("is_visual_mirror"):
+		bool_field(result, 39, bool(value["is_visual_mirror"]))
 	return result
 
 static func decode_map_entity_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"unit_id": 0, "x": 0.0, "z": 0.0, "yaw": 0.0, "alive": false, "state": PackedByteArray(), "account": "", "cell_x": 0, "cell_z": 0, "numerics": [], "speed_cells_per_second": 0.0, "facing": 0, "y": 0.0, "buffs": [], "entity_type": 0, "config_id": 0, "display_name": "", "shop_enabled": false, "persistent_id": 0, "presentation_model_id": "", "presentation_state_id": 0, "owner_unit_id": 0, "owner_persistent_id": 0, "created_by_ability_id": 0, "quest_starter_config_ids": [], "quest_ender_config_ids": [], "shop_item_config_ids": [], "trainer_id": 0, "quest_enabled": false, "conversation_enabled": false, "training_enabled": false, "repair_enabled": false, "recovery_enabled": false, "presentation_loadout_id": "", "extension_capabilities": [], "runtime_profile_revision": 0, "owned_unit_reaction": 0, "auto_cast_ability_ids": []}
+	var result := {"unit_id": 0, "x": 0.0, "z": 0.0, "yaw": 0.0, "alive": false, "state": PackedByteArray(), "account": "", "cell_x": 0, "cell_z": 0, "numerics": [], "speed_cells_per_second": 0.0, "facing": 0, "y": 0.0, "buffs": [], "entity_type": 0, "config_id": 0, "display_name": "", "shop_enabled": false, "persistent_id": 0, "presentation_model_id": "", "presentation_state_id": 0, "owner_unit_id": 0, "owner_persistent_id": 0, "created_by_ability_id": 0, "quest_starter_config_ids": [], "quest_ender_config_ids": [], "shop_item_config_ids": [], "trainer_id": 0, "quest_enabled": false, "conversation_enabled": false, "training_enabled": false, "repair_enabled": false, "recovery_enabled": false, "presentation_loadout_id": "", "extension_capabilities": [], "runtime_profile_revision": 0, "owned_unit_reaction": 0, "auto_cast_ability_ids": [], "is_visual_mirror": false}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -9097,6 +9694,11 @@ static func decode_map_entity_snapshot(payload: PackedByteArray) -> Dictionary:
 					result["auto_cast_ability_ids"].append(reader.uint32())
 				else:
 					reader.skip(tag.wire)
+			39:
+				if tag.wire == 0:
+					result["is_visual_mirror"] = reader.boolean()
+				else:
+					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
 	return result
@@ -9215,11 +9817,13 @@ static func encode_mm2_m_create_assigned_dynamic_map(value: Dictionary) -> Packe
 	if value.has("private_roster"):
 		if value["private_roster"] != null:
 			bytes_field(result, 6, encode_private_map_roster(value["private_roster"]))
+	if value.has("soft_max_players"):
+		varint_field(result, 7, int(value["soft_max_players"]))
 	return result
 
 static func decode_mm2_m_create_assigned_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"request_id": "", "map_config_id": 0, "map_instance_id": 0, "channel_id": 0, "max_players": 0, "private_roster": null}
+	var result := {"request_id": "", "map_config_id": 0, "map_instance_id": 0, "channel_id": 0, "max_players": 0, "private_roster": null, "soft_max_players": 0}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -9251,6 +9855,11 @@ static func decode_mm2_m_create_assigned_dynamic_map(payload: PackedByteArray) -
 			6:
 				if tag.wire == 2:
 					result["private_roster"] = decode_private_map_roster(reader.bytes_value())
+				else:
+					reader.skip(tag.wire)
+			7:
+				if tag.wire == 0:
+					result["soft_max_players"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -9288,17 +9897,19 @@ static func decode_mm2_m_public_map_status(payload: PackedByteArray) -> Dictiona
 				reader.skip(tag.wire)
 	return result
 
-static func encode_mm2_m_reserve_public_map(value: Dictionary) -> PackedByteArray:
+static func encode_mm2_m_release_public_map_reservation(value: Dictionary) -> PackedByteArray:
 	var result := PackedByteArray()
 	if value.has("map_instance_id"):
 		varint_field(result, 1, int(value["map_instance_id"]))
 	if value.has("character_id"):
 		varint_field(result, 2, int(value["character_id"]))
+	if value.has("reservation_id"):
+		string_field(result, 3, String(value["reservation_id"]))
 	return result
 
-static func decode_mm2_m_reserve_public_map(payload: PackedByteArray) -> Dictionary:
+static func decode_mm2_m_release_public_map_reservation(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"map_instance_id": 0, "character_id": 0}
+	var result := {"map_instance_id": 0, "character_id": 0, "reservation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -9310,6 +9921,58 @@ static func decode_mm2_m_reserve_public_map(payload: PackedByteArray) -> Diction
 			2:
 				if tag.wire == 0:
 					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 2:
+					result["reservation_id"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			90:
+				if tag.wire == 0:
+					result["rpc_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
+static func encode_mm2_m_reserve_public_map(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("map_instance_id"):
+		varint_field(result, 1, int(value["map_instance_id"]))
+	if value.has("character_id"):
+		varint_field(result, 2, int(value["character_id"]))
+	if value.has("reservation_id"):
+		string_field(result, 3, String(value["reservation_id"]))
+	if value.has("max_occupancy"):
+		varint_field(result, 4, int(value["max_occupancy"]))
+	return result
+
+static func decode_mm2_m_reserve_public_map(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"map_instance_id": 0, "character_id": 0, "reservation_id": "", "max_occupancy": 0}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["map_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 2:
+					result["reservation_id"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["max_occupancy"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -9330,11 +9993,13 @@ static func encode_mm2_s_acquire_public_map(value: Dictionary) -> PackedByteArra
 		varint_field(result, 2, int(value["channel_id"]))
 	if value.has("expires_at_ms"):
 		varint_field(result, 3, int(value["expires_at_ms"]))
+	if value.has("reservation_id"):
+		string_field(result, 4, String(value["reservation_id"]))
 	return result
 
 static func decode_mm2_s_acquire_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"instance": null, "channel_id": 0, "expires_at_ms": 0}
+	var result := {"instance": null, "channel_id": 0, "expires_at_ms": 0, "reservation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -9351,6 +10016,11 @@ static func decode_mm2_s_acquire_public_map(payload: PackedByteArray) -> Diction
 			3:
 				if tag.wire == 0:
 					result["expires_at_ms"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 2:
+					result["reservation_id"] = reader.string_value()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -9561,6 +10231,97 @@ static func decode_mm2_s_register_map_host(payload: PackedByteArray) -> Dictiona
 			92:
 				if tag.wire == 2:
 					result["message"] = reader.string_value()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
+static func encode_movement_continuation_snapshot(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("movement_sequence"):
+		varint_field(result, 1, int(value["movement_sequence"]))
+	if value.has("input_x"):
+		sint32_field(result, 2, int(value["input_x"]))
+	if value.has("input_z"):
+		sint32_field(result, 3, int(value["input_z"]))
+	if value.has("moving"):
+		bool_field(result, 4, bool(value["moving"]))
+	if value.has("target_cell_x"):
+		sint32_field(result, 5, int(value["target_cell_x"]))
+	if value.has("target_cell_z"):
+		sint32_field(result, 6, int(value["target_cell_z"]))
+	if value.has("remaining_step_ticks"):
+		varint_field(result, 7, int(value["remaining_step_ticks"]))
+	if value.has("elapsed_step_ticks"):
+		varint_field(result, 8, int(value["elapsed_step_ticks"]))
+	if value.has("grid_goal_active"):
+		bool_field(result, 9, bool(value["grid_goal_active"]))
+	if value.has("grid_goal_cell_x"):
+		sint32_field(result, 10, int(value["grid_goal_cell_x"]))
+	if value.has("grid_goal_cell_z"):
+		sint32_field(result, 11, int(value["grid_goal_cell_z"]))
+	return result
+
+static func decode_movement_continuation_snapshot(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"movement_sequence": 0, "input_x": 0, "input_z": 0, "moving": false, "target_cell_x": 0, "target_cell_z": 0, "remaining_step_ticks": 0, "elapsed_step_ticks": 0, "grid_goal_active": false, "grid_goal_cell_x": 0, "grid_goal_cell_z": 0}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["movement_sequence"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["input_x"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 0:
+					result["input_z"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["moving"] = reader.boolean()
+				else:
+					reader.skip(tag.wire)
+			5:
+				if tag.wire == 0:
+					result["target_cell_x"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			6:
+				if tag.wire == 0:
+					result["target_cell_z"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			7:
+				if tag.wire == 0:
+					result["remaining_step_ticks"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			8:
+				if tag.wire == 0:
+					result["elapsed_step_ticks"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			9:
+				if tag.wire == 0:
+					result["grid_goal_active"] = reader.boolean()
+				else:
+					reader.skip(tag.wire)
+			10:
+				if tag.wire == 0:
+					result["grid_goal_cell_x"] = reader.sint32()
+				else:
+					reader.skip(tag.wire)
+			11:
+				if tag.wire == 0:
+					result["grid_goal_cell_z"] = reader.sint32()
 				else:
 					reader.skip(tag.wire)
 			_:
@@ -10436,11 +11197,32 @@ static func encode_player_transfer_snapshot(value: Dictionary) -> PackedByteArra
 		string_field(result, 33, String(value["display_name"]))
 	for item in value.get("module_states", []):
 		bytes_field(result, 34, encode_player_module_state(item))
+	if value.has("has_target_position_override"):
+		bool_field(result, 35, bool(value["has_target_position_override"]))
+	if value.has("target_x"):
+		float_field(result, 36, float(value["target_x"]))
+	if value.has("target_y"):
+		float_field(result, 37, float(value["target_y"]))
+	if value.has("target_z"):
+		float_field(result, 38, float(value["target_z"]))
+	if value.has("target_yaw"):
+		float_field(result, 39, float(value["target_yaw"]))
+	if value.has("movement_continuation"):
+		if value["movement_continuation"] != null:
+			bytes_field(result, 40, encode_movement_continuation_snapshot(value["movement_continuation"]))
+	if value.has("periodic_save_remaining_ms"):
+		varint_field(result, 41, int(value["periodic_save_remaining_ms"]))
+	if value.has("engagement_target_character_id"):
+		varint_field(result, 42, int(value["engagement_target_character_id"]))
+	if value.has("engagement_expires_at_ms"):
+		varint_field(result, 43, int(value["engagement_expires_at_ms"]))
+	if value.has("seamless"):
+		bool_field(result, 44, bool(value["seamless"]))
 	return result
 
 static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"schema_version": 0, "transfer_id": "", "unit_id": 0, "account": "", "source_map_id": 0, "target_map_id": 0, "gate_name": "", "speed_cells_per_second": 0.0, "facing": 0, "alive": false, "numerics": [], "items": [], "source_map_instance_id": 0, "target_map_instance_id": 0, "buffs": [], "skill": null, "quests": [], "completed_quest_config_ids": [], "persistence_revision": 0, "character_id": 0, "gold": 0, "progression_revision": 0, "runtime_revision": 0, "wallet_revision": 0, "inventory_revision": 0, "quest_revision": 0, "starter_dungeon": null, "gate_epoch": 0, "player_config_id": 0, "owned_summons": [], "display_name": "", "module_states": []}
+	var result := {"schema_version": 0, "transfer_id": "", "unit_id": 0, "account": "", "source_map_id": 0, "target_map_id": 0, "gate_name": "", "speed_cells_per_second": 0.0, "facing": 0, "alive": false, "numerics": [], "items": [], "source_map_instance_id": 0, "target_map_instance_id": 0, "buffs": [], "skill": null, "quests": [], "completed_quest_config_ids": [], "persistence_revision": 0, "character_id": 0, "gold": 0, "progression_revision": 0, "runtime_revision": 0, "wallet_revision": 0, "inventory_revision": 0, "quest_revision": 0, "starter_dungeon": null, "gate_epoch": 0, "player_config_id": 0, "owned_summons": [], "display_name": "", "module_states": [], "has_target_position_override": false, "target_x": 0.0, "target_y": 0.0, "target_z": 0.0, "target_yaw": 0.0, "movement_continuation": null, "periodic_save_remaining_ms": 0, "engagement_target_character_id": 0, "engagement_expires_at_ms": 0, "seamless": false}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -10602,6 +11384,56 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 			34:
 				if tag.wire == 2:
 					result["module_states"].append(decode_player_module_state(reader.bytes_value()))
+				else:
+					reader.skip(tag.wire)
+			35:
+				if tag.wire == 0:
+					result["has_target_position_override"] = reader.boolean()
+				else:
+					reader.skip(tag.wire)
+			36:
+				if tag.wire == 5:
+					result["target_x"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			37:
+				if tag.wire == 5:
+					result["target_y"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			38:
+				if tag.wire == 5:
+					result["target_z"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			39:
+				if tag.wire == 5:
+					result["target_yaw"] = reader.float32()
+				else:
+					reader.skip(tag.wire)
+			40:
+				if tag.wire == 2:
+					result["movement_continuation"] = decode_movement_continuation_snapshot(reader.bytes_value())
+				else:
+					reader.skip(tag.wire)
+			41:
+				if tag.wire == 0:
+					result["periodic_save_remaining_ms"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			42:
+				if tag.wire == 0:
+					result["engagement_target_character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			43:
+				if tag.wire == 0:
+					result["engagement_expires_at_ms"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			44:
+				if tag.wire == 0:
+					result["seamless"] = reader.boolean()
 				else:
 					reader.skip(tag.wire)
 			_:
@@ -11951,11 +12783,15 @@ static func encode_s2_mm_acquire_public_map(value: Dictionary) -> PackedByteArra
 		varint_field(result, 2, int(value["character_id"]))
 	if value.has("preferred_instance_id"):
 		varint_field(result, 3, int(value["preferred_instance_id"]))
+	if value.has("chase_target_character_id"):
+		varint_field(result, 4, int(value["chase_target_character_id"]))
+	if value.has("party_namespace"):
+		string_field(result, 5, String(value["party_namespace"]))
 	return result
 
 static func decode_s2_mm_acquire_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
-	var result := {"map_config_id": 0, "character_id": 0, "preferred_instance_id": 0}
+	var result := {"map_config_id": 0, "character_id": 0, "preferred_instance_id": 0, "chase_target_character_id": 0, "party_namespace": ""}
 	while not reader.eof():
 		var tag := reader.tag()
 		match tag.field:
@@ -11972,6 +12808,16 @@ static func decode_s2_mm_acquire_public_map(payload: PackedByteArray) -> Diction
 			3:
 				if tag.wire == 0:
 					result["preferred_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["chase_target_character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			5:
+				if tag.wire == 2:
+					result["party_namespace"] = reader.string_value()
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -12215,6 +13061,48 @@ static func decode_s2_mm_party_action(payload: PackedByteArray) -> Dictionary:
 			90:
 				if tag.wire == 0:
 					result["rpc_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			_:
+				reader.skip(tag.wire)
+	return result
+
+static func encode_s2_mm_record_zone_crossing(value: Dictionary) -> PackedByteArray:
+	var result := PackedByteArray()
+	if value.has("character_id"):
+		varint_field(result, 1, int(value["character_id"]))
+	if value.has("map_config_id"):
+		varint_field(result, 2, int(value["map_config_id"]))
+	if value.has("map_instance_id"):
+		varint_field(result, 3, int(value["map_instance_id"]))
+	if value.has("channel_id"):
+		varint_field(result, 4, int(value["channel_id"]))
+	return result
+
+static func decode_s2_mm_record_zone_crossing(payload: PackedByteArray) -> Dictionary:
+	var reader := ProtoReader.new(payload)
+	var result := {"character_id": 0, "map_config_id": 0, "map_instance_id": 0, "channel_id": 0}
+	while not reader.eof():
+		var tag := reader.tag()
+		match tag.field:
+			1:
+				if tag.wire == 0:
+					result["character_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			2:
+				if tag.wire == 0:
+					result["map_config_id"] = reader.uint32()
+				else:
+					reader.skip(tag.wire)
+			3:
+				if tag.wire == 0:
+					result["map_instance_id"] = reader.uint64()
+				else:
+					reader.skip(tag.wire)
+			4:
+				if tag.wire == 0:
+					result["channel_id"] = reader.uint32()
 				else:
 					reader.skip(tag.wire)
 			_:

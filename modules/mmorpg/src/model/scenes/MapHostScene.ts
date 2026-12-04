@@ -9,6 +9,13 @@ import {
 import { MapHostComponent } from "../mapHost/MapHostComponent";
 import { MAP_DEPLOYMENT_PACK_ID, ResolveMapHostDeployment } from "../mapHost/MapHostDeployment";
 import { MapContentProfileComponent } from "../map/MapContentProfileComponent";
+import { GameConfigs } from "../generated/facade";
+import {
+  WORLD_TOPOLOGY_PACK_ID,
+  WorldTopologyRegistry,
+  type ZoneContentClearancePoint,
+  type ZoneSpatialCheckInput,
+} from "../world/WorldZoneTopology";
 import { PlayerDirectoryComponent } from "../mapHost/PlayerDirectoryComponent";
 import { DynamicMapLifecycleComponent } from "../mapHost/DynamicMapLifecycleComponent";
 import { MapHostRegistrationComponent } from "../mapHost/MapHostRegistrationComponent";
@@ -36,7 +43,69 @@ export class MapHostScene extends EntryScene {
     this.AddComponent(DynamicMapLifecycleComponent);
     this.AddComponent(MapHostRegistrationComponent);
     applyEntityExtensions(this);
+    const resolvedTopology = WorldTopologyRegistry.LoadFromDataPack(
+      RuntimeDataPackRegistry.Instance.TryGet(WORLD_TOPOLOGY_PACK_ID),
+    );
+    if (resolvedTopology && resolvedTopology.customMaps.length > 0) {
+      for (const custom of resolvedTopology.customMaps) {
+        const template = mapContent.Resolve(custom.cloneFromMapConfigId);
+        if (!template) {
+          throw new Error(`world topology customMap ${custom.id} references missing template ${custom.cloneFromMapConfigId}`);
+        }
+        const cold = GameConfigs.MapConfig.TryGet(custom.cloneFromMapConfigId);
+        mapContent.Register(WORLD_TOPOLOGY_PACK_ID, [
+          {
+            id: custom.id,
+            entryPlayersPerTick: template.entryPlayersPerTick,
+            entryQueueCapacity: template.entryQueueCapacity,
+            aoi: template.aoi,
+            spatial: {
+              ...template.spatial,
+              ...(cold?.navigationVersion ? { navigationVersion: cold.navigationVersion } : {}),
+              spawnX: custom.spawnX ?? template.spatial.spawnX,
+              spawnY: custom.spawnY ?? template.spatial.spawnY,
+              spawnZ: custom.spawnZ ?? template.spatial.spawnZ,
+              spawnYaw: custom.spawnYaw ?? template.spatial.spawnYaw,
+            },
+          },
+        ]);
+      }
+    }
     mapContent.Seal();
+    if (resolvedTopology) {
+      const checks: ZoneSpatialCheckInput[] = [];
+      const monsterAreas = GameConfigs.MonsterAreaConfig.GetAll();
+      const fixedUpdateMs = config.process.game?.fixedUpdateMs;
+      for (const zone of resolvedTopology.topology.AllZones()) {
+        const resolvedMap = mapContent.Resolve(zone.mapConfigId);
+        if (!resolvedMap) {
+          throw new Error(`world topology references unknown mapConfigId: ${zone.mapConfigId}`);
+        }
+        const contentPoints: ZoneContentClearancePoint[] = monsterAreas
+          .filter((area) => area.mapConfigId === zone.mapConfigId)
+          .map((area) => ({
+            label: `monsterArea#${area.id}`,
+            localX: area.spawnX,
+            localZ: area.spawnZ,
+          }));
+        if (zone.mapConfigId === 100) {
+          contentPoints.push(
+            { label: "starterNpc#9001", localX: resolvedMap.spatial.spawnX + 3, localZ: resolvedMap.spatial.spawnZ },
+            { label: "starterShopNpc#9002", localX: resolvedMap.spatial.spawnX + 8, localZ: resolvedMap.spatial.spawnZ },
+          );
+        }
+        checks.push({
+          mapConfigId: zone.mapConfigId,
+          spatialMode: resolvedMap.spatial.spatialMode,
+          widthCells: resolvedMap.spatial.widthCells,
+          depthCells: resolvedMap.spatial.depthCells,
+          cellSizeMeters: resolvedMap.spatial.cellSizeMeters,
+          ...(fixedUpdateMs !== undefined ? { fixedUpdateMs } : {}),
+          contentPoints,
+        });
+      }
+      resolvedTopology.topology.ValidateSpatialAndContent(checks);
+    }
     this.mapHost.InitializeStaticMaps();
   }
 

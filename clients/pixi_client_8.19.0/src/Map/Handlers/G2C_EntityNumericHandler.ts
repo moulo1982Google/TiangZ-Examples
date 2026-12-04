@@ -7,6 +7,6 @@ import { MapMessageScope } from "../MapMessageScope";
 @clientMessageHandler(MapMessageScope, ClientMessages.EntityNumeric)
 export class G2C_EntityNumericHandler implements ClientMessageHandler<MapWorld, G2C_EntityNumeric> {
   handle(world: MapWorld, message: G2C_EntityNumeric): void {
-    world.applyNumerics(message.numerics);
+    world.applyNumerics(message.numerics, message.serverTick);
   }
 }
