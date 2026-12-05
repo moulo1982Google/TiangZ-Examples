@@ -81,6 +81,7 @@
     "test:seamless-runtime": "node tools/seamless_runtime_smoke.mjs",
     "soak:seamless": "node perf/chaos/run_seamless_b1_soak.mjs",
     "soak:seamless:220": "node tools/chaos/seamless_220_soak.mjs",
+    "advisor:topology": "node tools/topology_advisor.mjs",
     "verify:server-assets": "node tools/observability/verify_observability.mjs && node tools/verify_production_deploy.mjs && node --test tools/chaos/recovery_acceptance.test.mjs",
     "test:native": "node tools/native_test.mjs",
     "test:perf-runtime-log": "node tools/runtime_log_health_self_test.mjs",

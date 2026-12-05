@@ -17,17 +17,23 @@ const plan = {
   networkIsolation: "--network none (loopback-only inside container; zero host ports, zero contact with goudao-gray-220-*)",
   action: opts.action,
   parameters: {
+    profile: opts.profile,
     hours: opts.hours,
     players: opts.players,
     topology: opts.topology,
     epochSeconds: opts.epochSeconds,
+    scaleDownEvery: opts.scaleDownEvery,
+    shardSoftCap: opts.shardSoftCap ?? null,
+    shardHardCap: opts.shardHardCap ?? null,
+    cpus: opts.cpus,
+    memory: opts.memory,
     injectFaults: opts.injectFaults,
   },
   commands: {
     plan: "npm run soak:seamless:220",
     preflightReadOnly: "npm run soak:seamless:220 -- --check",
-    stageAndBuildOn220: `npm run soak:seamless:220 -- --stage --confirm ${STAGE_CONFIRM}`,
-    startLongHaulOn220: `npm run soak:seamless:220 -- --start --hours ${opts.hours} --players ${opts.players} --confirm ${START_CONFIRM}`,
+    stageAndBuildOn220: `npm run soak:seamless:220 -- --stage --profile ${opts.profile} --confirm ${STAGE_CONFIRM}`,
+    startLongHaulOn220: `npm run soak:seamless:220 -- --start --profile ${opts.profile} --topology ${opts.topology} --hours ${opts.hours} --players ${opts.players} --confirm ${START_CONFIRM}`,
     checkLiveStatus: "npm run soak:seamless:220 -- --status",
     gracefulStop: "npm run soak:seamless:220 -- --stop",
   },
@@ -75,14 +81,30 @@ if (opts.action === "stage") {
     throw new Error(`Refusing --stage without --confirm ${STAGE_CONFIRM}`);
   }
   const qRoot = shQuote(opts.remoteRoot);
-  const qTiangZ = shQuote(`${opts.remoteRoot}/src/TiangZ`);
-  const qExamples = shQuote(`${opts.remoteRoot}/src/TiangZ-Examples`);
   const qRuns = shQuote(`${opts.remoteRoot}/runs`);
+  const qCargoTarget = shQuote(`${opts.remoteRoot}/cargo-target`);
   console.log(`[b1-220] Preparing isolated directory ${opts.remoteRoot}/src on ${opts.sshHost}...`);
-  runSsh(opts.sshHost, `mkdir -p ${qTiangZ} ${qExamples} ${qRuns}`);
-  await streamRepoTar(engine, opts.sshHost, `${opts.remoteRoot}/src/TiangZ`);
-  await streamRepoTar(examples, opts.sshHost, `${opts.remoteRoot}/src/TiangZ-Examples`);
-  console.log(`[b1-220] Building Linux MMORPG bundle & native binary inside isolated tiangz-linux-builder...`);
+  const prepCmd = [
+    "set -euo pipefail",
+    `mkdir -p ${qRoot} ${qRuns} ${qCargoTarget}`,
+    "BUILDER_IMAGE=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^tiangz-linux-builder:' | head -n 1)",
+    `docker run --rm --network none -v ${shQuote(`${opts.remoteRoot}:/soak`)} --entrypoint bash "$BUILDER_IMAGE" -lc "rm -rf /soak/src/TiangZ /soak/src/TiangZ-Examples && mkdir -p /soak/src/TiangZ /soak/src/TiangZ-Examples && chown -R $(id -u):$(id -g) /soak/src"`,
+  ].join("; ");
+  runSsh(opts.sshHost, prepCmd);
+  await streamRepoTar(engine, opts.sshHost, `${opts.remoteRoot}/src/TiangZ`, [
+    "--exclude=tools/third_party/luban/4.10.2",
+    "--exclude=dist",
+    "--exclude=perf",
+  ]);
+  await streamRepoTar(examples, opts.sshHost, `${opts.remoteRoot}/src/TiangZ-Examples`, [
+    "--exclude=clients",
+    "--exclude=packages/slg",
+    "--exclude=packages/mmorpg/modules",
+    "--exclude=packages/mmorpg/dist",
+    "--exclude=dist",
+  ]);
+  console.log(`[b1-220] Building Linux MMORPG bundle & native ${opts.profile} binary inside isolated tiangz-linux-builder...`);
+  const releaseFlag = opts.profile === "release" ? " --release" : "";
   const innerBuildScript = [
     "set -euo pipefail",
     "ln -sfn /opt/tiangz-deps/node_modules /soak/src/TiangZ/node_modules",
@@ -92,15 +114,15 @@ if (opts.action === "stage") {
     "ln -s /opt/tiangz/luban/4.10.2 /soak/src/TiangZ/tools/third_party/luban/4.10.2",
     "node tools/example_package.mjs setup --package mmorpg",
     "node tools/server.mjs build --modules-dir packages/mmorpg/modules --out-dir packages/mmorpg/dist --runtime-root packages/mmorpg --config packages/mmorpg/configs/local/seamless-world.json",
-    "node tools/server.mjs native-build --modules-dir packages/mmorpg/modules --offline",
+    `CARGO_TARGET_DIR=/soak/cargo-target CARGO_BUILD_JOBS=8 node tools/server.mjs native-build --modules-dir packages/mmorpg/modules${releaseFlag}`,
   ].join(" && ");
   const buildCmd = [
     "set -euo pipefail",
     "BUILDER_IMAGE=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^tiangz-linux-builder:' | head -n 1)",
-    `docker run --rm --init --network none -v ${shQuote(`${opts.remoteRoot}:/soak`)} -w /soak/src/TiangZ-Examples --entrypoint bash "$BUILDER_IMAGE" -lc ${shQuote(innerBuildScript)}`,
+    `docker run --rm --init --cpus 10 --memory 10g -v ${shQuote(`${opts.remoteRoot}:/soak`)} -w /soak/src/TiangZ-Examples --entrypoint bash "$BUILDER_IMAGE" -lc ${shQuote(innerBuildScript)}`,
   ].join("; ");
   runSshInherit(opts.sshHost, buildCmd);
-  console.log(`[b1-220] Stage & Linux build complete under ${opts.remoteRoot}`);
+  console.log(`[b1-220] Stage & Linux ${opts.profile} build complete under ${opts.remoteRoot}`);
   process.exit(0);
 }
 
@@ -111,9 +133,12 @@ if (opts.action === "start") {
   const runId = `b1-soak-${new Date().toISOString().replace(/[^0-9A-Za-z_-]/g, "-")}`;
   const totalSeconds = Math.max(60, Math.round(opts.hours * 3_600));
   const faultFlag = opts.injectFaults ? " --inject-faults" : "";
+  const softFlag = opts.shardSoftCap !== undefined ? ` --shard-soft-cap ${opts.shardSoftCap}` : "";
+  const hardFlag = opts.shardHardCap !== undefined ? ` --shard-hard-cap ${opts.shardHardCap}` : "";
   const innerRunCmd =
-    `exec node perf/chaos/run_seamless_b1_soak.mjs --run --topology ${opts.topology} ` +
-    `--players ${opts.players} --seconds ${totalSeconds} --epoch-seconds ${opts.epochSeconds}${faultFlag} ` +
+    `exec node perf/chaos/run_seamless_b1_soak.mjs --run --profile ${opts.profile} --topology ${opts.topology} ` +
+    `--players ${opts.players} --seconds ${totalSeconds} --epoch-seconds ${opts.epochSeconds} ` +
+    `--scale-down-every ${opts.scaleDownEvery}${softFlag}${hardFlag}${faultFlag} ` +
     `--run-dir /soak/runs/${runId} --confirm run-isolated-seamless-b1-soak > /soak/runs/${runId}/stdout.log 2>&1`;
   const qRunDir = shQuote(`${opts.remoteRoot}/runs/${runId}`);
   const qCurrent = shQuote(`${opts.remoteRoot}/runs/current`);
@@ -124,7 +149,7 @@ if (opts.action === "start") {
     `mkdir -p ${qRunDir}`,
     `ln -sfn ${qRunDir} ${qCurrent}`,
     "BUILDER_IMAGE=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^tiangz-linux-builder:' | head -n 1)",
-    `docker run -d --init --name ${CONTAINER_NAME} --network none -v ${shQuote(`${opts.remoteRoot}:/soak`)} -w /soak/src/TiangZ-Examples --entrypoint bash "$BUILDER_IMAGE" -lc ${shQuote(innerRunCmd)}`,
+    `docker run -d --init --name ${CONTAINER_NAME} --network none --cpus ${opts.cpus} --memory ${opts.memory} -v ${shQuote(`${opts.remoteRoot}:/soak`)} -w /soak/src/TiangZ-Examples --entrypoint bash "$BUILDER_IMAGE" -lc ${shQuote(innerRunCmd)}`,
     `echo ${shQuote(`STARTED_RUN=${opts.remoteRoot}/runs/${runId}`)}`,
   ].join("; ");
   const out = runSsh(opts.sshHost, startCmd);
@@ -137,10 +162,14 @@ if (opts.action === "status") {
   const statusCmd = [
     "set -euo pipefail",
     `docker ps -a --filter "name=^/${CONTAINER_NAME}$" --format 'CONTAINER={{.Names}} STATUS={{.Status}}' || true`,
+    `docker stats --no-stream --format 'LIVE_STATS CPU={{.CPUPerc}} MEM={{.MemUsage}}' ${CONTAINER_NAME} 2>/dev/null || true`,
     `CUR=${qCurrent}`,
     "if [ -d \"$CUR\" ]; then",
     "  echo \"RUN_DIR=$(readlink -f \"$CUR\")\"",
     "  if [ -f \"$CUR/summary.json\" ]; then cat \"$CUR/summary.json\"; fi",
+    "  if [ -f \"$CUR/resources.jsonl\" ]; then echo '--- RECENT RESOURCES (last 3) ---'; tail -n 3 \"$CUR/resources.jsonl\"; fi",
+    "  if [ -f \"$CUR/metrics.jsonl\" ]; then echo '--- RECENT V8/RSS METRICS (last 2) ---'; tail -n 2 \"$CUR/metrics.jsonl\"; fi",
+    "  if [ -f \"$CUR/smaps.jsonl\" ]; then echo '--- RECENT SMAPS ATTRIBUTION (last 2) ---'; tail -n 2 \"$CUR/smaps.jsonl\"; fi",
     "  if [ -f \"$CUR/events.jsonl\" ]; then echo '--- RECENT EVENTS (last 10) ---'; tail -n 10 \"$CUR/events.jsonl\"; fi",
     "else echo 'No runs recorded yet under remoteRoot'; fi",
   ].join("\n");
@@ -187,7 +216,7 @@ function runSshInherit(host, remoteScript) {
   }
 }
 
-function streamRepoTar(localDir, host, remoteDir) {
+function streamRepoTar(localDir, host, remoteDir, extraExcludes = []) {
   return new Promise((resolve, reject) => {
     const tarArgs = [
       "-cf", "-",
@@ -197,6 +226,7 @@ function streamRepoTar(localDir, host, remoteDir) {
       "--exclude=temp",
       "--exclude=logs",
       "--exclude=coverage",
+      ...extraExcludes,
       "-C", localDir,
       ".",
     ];
@@ -259,19 +289,43 @@ function parseArgs(argv) {
   if (!["single-process", "multi-process"].includes(topology)) {
     throw new Error("--topology must be single-process or multi-process");
   }
-  const hours = Number(map.get("--hours") ?? 4);
+  const profile = map.get("--profile") ?? "release";
+  if (!["debug", "release"].includes(profile)) {
+    throw new Error("--profile must be debug or release");
+  }
+  const hours = Number(map.get("--hours") ?? 2);
   const players = Math.floor(Number(map.get("--players") ?? 24));
   const epochSeconds = Math.floor(Number(map.get("--epoch-seconds") ?? 180));
+  const defaultScaleDownEvery = hours >= 0.5 ? 6 : 0;
+  const scaleDownEvery = Math.floor(Number(map.get("--scale-down-every") ?? defaultScaleDownEvery));
+  const shardSoftRaw = map.get("--shard-soft-cap");
+  const shardHardRaw = map.get("--shard-hard-cap");
+  const shardSoftCap = shardSoftRaw ? Math.floor(Number(shardSoftRaw)) : undefined;
+  const shardHardCap = shardHardRaw ? Math.floor(Number(shardHardRaw)) : undefined;
+  const cpus = Number(map.get("--cpus") ?? 8);
+  const memory = map.get("--memory") ?? "4g";
   if (!Number.isFinite(hours) || hours <= 0 || hours > 720) throw new Error("--hours must be in (0, 720]");
   if (!Number.isSafeInteger(players) || players < 2 || players > 2000) throw new Error("--players must be 2..2000");
   if (!Number.isSafeInteger(epochSeconds) || epochSeconds < 15 || epochSeconds > 3600) throw new Error("--epoch-seconds must be 15..3600");
+  if (!Number.isSafeInteger(scaleDownEvery) || scaleDownEvery < 0 || scaleDownEvery > 100) throw new Error("--scale-down-every must be 0..100");
+  if (shardSoftCap !== undefined && (!Number.isSafeInteger(shardSoftCap) || shardSoftCap < 1 || shardSoftCap > 2000)) throw new Error("--shard-soft-cap must be 1..2000");
+  if (shardHardCap !== undefined && (!Number.isSafeInteger(shardHardCap) || shardHardCap < 1 || shardHardCap > 2000)) throw new Error("--shard-hard-cap must be 1..2000");
+  if (shardSoftCap !== undefined && shardHardCap !== undefined && shardSoftCap > shardHardCap) throw new Error("--shard-soft-cap must be <= --shard-hard-cap");
+  if (!Number.isFinite(cpus) || cpus < 1 || cpus > 32) throw new Error("--cpus must be 1..32");
+  if (!/^[1-9][0-9]*[mg]$/u.test(memory)) throw new Error(`Invalid --memory: ${memory}`);
   return {
     action,
+    profile,
     sshHost,
     remoteRoot,
     hours,
     players,
     epochSeconds,
+    scaleDownEvery,
+    shardSoftCap,
+    shardHardCap,
+    cpus,
+    memory,
     topology,
     injectFaults: flags.has("--inject-faults"),
     jsonOnly: flags.has("--json"),

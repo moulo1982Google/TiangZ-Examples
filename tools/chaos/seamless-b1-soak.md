@@ -16,6 +16,12 @@
 
 ## 2. 本机命令（安全边界：无参数默认仅输出计划）
 
+### 2.1 计时与内存诊断产物
+
+- `events.jsonl` 每轮 `epoch_passed` 中：`seamTraverseP50Ms/P99Ms` 是**往返穿越耗时**（掉头起步到下一次跨界通知，含走过防抖缓冲带的时间，不是切换耗时）；`snapshotReadyRttP50Ms/P99Ms` 是客户端确认跨界后 `mapSnapshotReady` 往返耗时，即新地图恢复可交互所需时间。
+- Gate 每 60 秒输出一条 `seamless handoff timing` 日志，按 `lockWait / acquire / resolve / transfer / total` 五个阶段给出窗口内 P50/P99/最大值及直方图；`total` 为 Gate 收到 MapHost 越界请求到推送 `G2C_SeamlessZoneHandoff` 的耗时，不含 MapHost 越界检测（每 50ms 一帧）与 MapHost→Gate 投递。
+- `metrics.jsonl` 每 30 秒抓取引擎 `/metrics`：`rssBytes`、`heapUsedBytes`、`heapTotalBytes`、`gcCount`、`gcMs`。`summary.json.memoryDiagnostics` 按窗口最低点（近似 GC 后存活量）计算 V8 堆与 RSS 斜率，仅作诊断，不参与门禁；RSS 门禁仍按 `resources.jsonl` 每轮边界采样计算，口径与历史运行一致。
+
 ```powershell
 # 1) 仅打印计划（不启动任何进程）
 npm run soak:seamless

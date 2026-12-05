@@ -9,7 +9,7 @@ const engine = path.resolve(process.env.TIANGZ_ENGINE_ROOT ?? path.join(root, ".
 const args = process.argv.slice(2), action = args.shift() ?? "check";
 for (let index = 0; index < args.length; index++) {
   const value = args[index];
-  if (["--debug", "--offline"].includes(value)) continue;
+  if (["--debug", "--offline", "--release"].includes(value)) continue;
   if (!["--modules-dir", "--out-dir", "--runtime-root", "--config"].includes(value)) throw new Error(`unknown server option: ${value}`);
   if (!args[index + 1] || args[index + 1].startsWith("--")) throw new Error(`${value} requires a path`);
   if (args.indexOf(value) !== index) throw new Error(`duplicate server option: ${value}`);
@@ -54,7 +54,13 @@ if (["prepare", "build", "check"].includes(action)) {
     }
   }
 } else if (action === "native-build") {
-  tool("build_module_native.mjs", "--modules-dir", modules, ...(args.includes("--offline") ? ["--offline"] : []));
+  tool(
+    "build_module_native.mjs",
+    "--modules-dir",
+    modules,
+    ...(args.includes("--offline") ? ["--offline"] : []),
+    ...(args.includes("--release") ? ["--release"] : []),
+  );
 } else if (action === "start") {
   const { loadGameModuleCatalog } = await import(pathToFileURL(path.join(engine, "tools/game_module_catalog.mjs")));
   const { moduleNativeFingerprint } = await import(pathToFileURL(path.join(engine, "tools/module_native.mjs")));

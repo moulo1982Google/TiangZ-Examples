@@ -64,6 +64,7 @@ import {
 import { GateProtocol, MapProtocol, MapHostLifecycleProtocol } from "../generated/server/demo/protocol/rpcs";
 import { GameConfigs } from "../generated/facade";
 import { GatePlayerRoute, type GatePlayerMapLocation } from "../gate/GatePlayerRoute";
+import { SeamlessHandoffTimingStats, type SeamlessTimingSnapshot } from "../gate/SeamlessHandoffTimingStats";
 import { IsGateReachable } from "../gate/GateHealth";
 import { GateSession } from "../gate/GateSession";
 import { DecodeLoginToken } from "../login/LoginToken";
@@ -103,6 +104,13 @@ interface MapResumeResult {
   readonly routeLost: boolean;
 }
 
+/** Gate 无缝迁移内部阶段耗时，由 ExecuteSeamlessTransfer 在推送成功后填写。 / Gate seamless transfer phase timings filled by ExecuteSeamlessTransfer after a successful push. */
+interface SeamlessTransferTiming {
+  resolveMs: number;
+  transferMs: number;
+  pushedAtMs: number;
+}
+
 @entryScene()
 export class GateScene extends EntryScene {
   protected override readonly mailbox = "unordered" as const;
@@ -117,7 +125,17 @@ export class GateScene extends EntryScene {
   private pendingDisconnectConnIds?: Set<number>;
   private pendingDisconnectsByAccount?: Map<string, Set<number>>;
   private seamlessBroadcastPausedUnitIds?: Set<number>;
+  private seamlessHandoffTiming?: SeamlessHandoffTimingStats;
   private handoffEpochCounter = 1;
+
+  private SeamlessHandoffTiming(): SeamlessHandoffTimingStats {
+    return (this.seamlessHandoffTiming ??= new SeamlessHandoffTimingStats());
+  }
+
+  /** 窗口到期时输出一条切换耗时汇总，不逐次打日志。 / Logs one aggregated timing line per elapsed window instead of per handoff. */
+  private LogSeamlessHandoffTiming(snapshot: SeamlessTimingSnapshot | undefined): void {
+    if (snapshot) this.logger?.info("seamless handoff timing", { ...snapshot });
+  }
 
   private PendingDisconnects(): Set<number> {
     return (this.pendingDisconnectConnIds ??= new Set<number>());
@@ -556,6 +574,7 @@ export class GateScene extends EntryScene {
   @message(GateMessages.RequestSeamlessHandoff)
   protected RequestSeamlessHandoff(request: M2G_RequestSeamlessHandoff): void {
     void this.HandleSeamlessHandoffRequest(request).catch((error) => {
+      this.LogSeamlessHandoffTiming(this.SeamlessHandoffTiming().RecordAborted(Date.now()));
       this.logger.warn("seamless zone handoff deferred or aborted", {
         unitId: request.unitId,
         characterId: request.characterId.toString(),
@@ -1641,10 +1660,12 @@ export class GateScene extends EntryScene {
   private async HandleSeamlessHandoffRequest(request: M2G_RequestSeamlessHandoff): Promise<void> {
     const route = this.routesByUnitId.get(request.unitId);
     if (!route || route.characterId !== request.characterId) return;
+    const receivedAtMs = Date.now();
     await this.Locks.RunExclusive(
       GATE_PLAYER_LOCK,
       route.account,
       async () => {
+        const lockedAtMs = Date.now();
         try {
           if (
             !route.supportsSeamlessHandoff ||
@@ -1682,6 +1703,8 @@ export class GateScene extends EntryScene {
             }
           }
 
+          const acquiredAtMs = Date.now();
+          const timing: SeamlessTransferTiming = { resolveMs: 0, transferMs: 0, pushedAtMs: 0 };
           await this.ExecuteSeamlessTransfer(route, {
             targetMapInstanceId,
             targetMapConfigId: request.targetZoneMapId,
@@ -1689,7 +1712,16 @@ export class GateScene extends EntryScene {
             channelId,
             reservationId,
             inPlaceShardSwitch: false,
-          });
+          }, timing);
+          if (timing.pushedAtMs > 0) {
+            this.LogSeamlessHandoffTiming(this.SeamlessHandoffTiming().Record({
+              lockWait: lockedAtMs - receivedAtMs,
+              acquire: acquiredAtMs - lockedAtMs,
+              resolve: timing.resolveMs,
+              transfer: timing.transferMs,
+              total: timing.pushedAtMs - receivedAtMs,
+            }, timing.pushedAtMs));
+          }
         } finally {
           this.DrainPendingDisconnect(route);
         }
@@ -1708,6 +1740,7 @@ export class GateScene extends EntryScene {
       readonly reservationId: string;
       readonly inPlaceShardSwitch: boolean;
     },
+    timing?: SeamlessTransferTiming,
   ): Promise<{ readonly switched: boolean; readonly mapInstanceId: bigint; readonly channelId: number }> {
     const releaseReservation = () => {
       if (target.reservationId && target.targetMapHost) {
@@ -1743,6 +1776,7 @@ export class GateScene extends EntryScene {
     this.beginActorTransfer(connectionId);
     this.SeamlessPausedUnits().add(source.unitId);
     try {
+      const resolveStartedAtMs = Date.now();
       const resolved = await this.location.Resolve({
         unitId: source.unitId,
         account: "",
@@ -1766,6 +1800,7 @@ export class GateScene extends EntryScene {
       }
       source = route.map!;
 
+      const transferStartedAtMs = Date.now();
       const response = await this.scenes.callActor<G2M_TransferPlayer, M2G_TransferPlayer>(
         {
           scene: source.mapHost,
@@ -1844,6 +1879,12 @@ export class GateScene extends EntryScene {
             depthCells: spatial.depthCells,
             cellSizeMeters: spatial.cellSizeMeters,
           });
+          if (timing) {
+            const pushedAtMs = Date.now();
+            timing.resolveMs = transferStartedAtMs - resolveStartedAtMs;
+            timing.transferMs = pushedAtMs - transferStartedAtMs;
+            timing.pushedAtMs = pushedAtMs;
+          }
         } else {
           // 未声明无缝能力的旧客户端自动降级标准重同步，确保六端永不卡死。
           this.SeamlessPausedUnits().delete(response.unitId);
