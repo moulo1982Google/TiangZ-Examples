@@ -1,6 +1,7 @@
 import { Component, component } from "#tiangz/core";
 import { GameConfigs } from "../generated/facade";
 import { freezeSpatialProfile, type MapRuntimeSpatialProfile } from "./MapRuntimeProfileComponent";
+import type { WorldTopologyCustomMapInput } from "../world/WorldZoneTopology";
 
 export interface MapContentDefinition {
   readonly id: number;
@@ -41,6 +42,33 @@ export class MapContentProfileComponent extends Component {
         aoi: Object.freeze({ ...aoi, tiers: Object.freeze(aoi.tiers.map(t => Object.freeze({ ...t })).sort((a,b) => a.rangeGrids-b.rangeGrids)) }) }));
     }
     for (const [id, value] of pending) this.definitions.set(id, value);
+  }
+
+  /** 按世界拓扑 customMaps 条目克隆登记地图资料，并应用可选入图速率与 AOI 覆写。 / Clones and registers custom maps from world topology with optional admission and AOI overrides. */
+  RegisterFromTopologyCustomMaps(owner: string, customMaps: readonly WorldTopologyCustomMapInput[]): void {
+    for (const custom of customMaps) {
+      const template = this.Resolve(custom.cloneFromMapConfigId);
+      if (!template) {
+        throw new Error(`world topology customMap ${custom.id} references missing template ${custom.cloneFromMapConfigId}`);
+      }
+      const cold = GameConfigs.MapConfig.TryGet(custom.cloneFromMapConfigId);
+      this.Register(owner, [
+        {
+          id: custom.id,
+          entryPlayersPerTick: custom.entryPlayersPerTick ?? template.entryPlayersPerTick,
+          entryQueueCapacity: template.entryQueueCapacity,
+          aoi: custom.aoi ?? template.aoi,
+          spatial: {
+            ...template.spatial,
+            ...(cold?.navigationVersion ? { navigationVersion: cold.navigationVersion } : {}),
+            spawnX: custom.spawnX ?? template.spatial.spawnX,
+            spawnY: custom.spawnY ?? template.spatial.spawnY,
+            spawnZ: custom.spawnZ ?? template.spatial.spawnZ,
+            spawnYaw: custom.spawnYaw ?? template.spatial.spawnYaw,
+          },
+        },
+      ]);
+    }
   }
 
   /** 地图启动前封闭目录。 / Seals the catalog before maps start. */

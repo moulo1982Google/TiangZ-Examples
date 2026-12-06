@@ -18,11 +18,17 @@ const plan = {
   action: opts.action,
   parameters: {
     profile: opts.profile,
+    zonePreset: opts.zonePreset,
     hours: opts.hours,
     players: opts.players,
     topology: opts.topology,
     epochSeconds: opts.epochSeconds,
     scaleDownEvery: opts.scaleDownEvery,
+    bootSettleMs: opts.bootSettleMs ?? null,
+    inZoneDwellMs: opts.inZoneDwellMs ?? null,
+    inZoneMoveMs: opts.inZoneMoveMs ?? null,
+    crossMoveMs: opts.crossMoveMs ?? null,
+    patrolPauseMs: opts.patrolPauseMs ?? null,
     shardSoftCap: opts.shardSoftCap ?? null,
     shardHardCap: opts.shardHardCap ?? null,
     cpus: opts.cpus,
@@ -133,12 +139,18 @@ if (opts.action === "start") {
   const runId = `b1-soak-${new Date().toISOString().replace(/[^0-9A-Za-z_-]/g, "-")}`;
   const totalSeconds = Math.max(60, Math.round(opts.hours * 3_600));
   const faultFlag = opts.injectFaults ? " --inject-faults" : "";
+  const zoneFlag = opts.zonePreset !== "2x2" ? ` --zone-preset ${opts.zonePreset}` : "";
+  const settleFlag = opts.bootSettleMs !== undefined ? ` --boot-settle-ms ${opts.bootSettleMs}` : "";
+  const dwellFlag = opts.inZoneDwellMs !== undefined ? ` --in-zone-dwell-ms ${opts.inZoneDwellMs}` : "";
+  const moveFlag = opts.inZoneMoveMs !== undefined ? ` --in-zone-move-ms ${opts.inZoneMoveMs}` : "";
+  const crossFlag = opts.crossMoveMs !== undefined ? ` --cross-move-ms ${opts.crossMoveMs}` : "";
+  const pauseFlag = opts.patrolPauseMs !== undefined ? ` --patrol-pause-ms ${opts.patrolPauseMs}` : "";
   const softFlag = opts.shardSoftCap !== undefined ? ` --shard-soft-cap ${opts.shardSoftCap}` : "";
   const hardFlag = opts.shardHardCap !== undefined ? ` --shard-hard-cap ${opts.shardHardCap}` : "";
   const innerRunCmd =
-    `exec node perf/chaos/run_seamless_b1_soak.mjs --run --profile ${opts.profile} --topology ${opts.topology} ` +
-    `--players ${opts.players} --seconds ${totalSeconds} --epoch-seconds ${opts.epochSeconds} ` +
-    `--scale-down-every ${opts.scaleDownEvery}${softFlag}${hardFlag}${faultFlag} ` +
+    `exec node perf/chaos/run_seamless_b1_soak.mjs --run --profile ${opts.profile} --topology ${opts.topology}` +
+    `${zoneFlag} --players ${opts.players} --seconds ${totalSeconds} --epoch-seconds ${opts.epochSeconds} ` +
+    `--scale-down-every ${opts.scaleDownEvery}${settleFlag}${dwellFlag}${moveFlag}${crossFlag}${pauseFlag}${softFlag}${hardFlag}${faultFlag} ` +
     `--run-dir /soak/runs/${runId} --confirm run-isolated-seamless-b1-soak > /soak/runs/${runId}/stdout.log 2>&1`;
   const qRunDir = shQuote(`${opts.remoteRoot}/runs/${runId}`);
   const qCurrent = shQuote(`${opts.remoteRoot}/runs/current`);
@@ -293,11 +305,25 @@ function parseArgs(argv) {
   if (!["debug", "release"].includes(profile)) {
     throw new Error("--profile must be debug or release");
   }
+  const zonePreset = map.get("--zone-preset") ?? "2x2";
+  if (!["2x2", "12z"].includes(zonePreset)) {
+    throw new Error("--zone-preset must be 2x2 or 12z");
+  }
   const hours = Number(map.get("--hours") ?? 2);
   const players = Math.floor(Number(map.get("--players") ?? 24));
   const epochSeconds = Math.floor(Number(map.get("--epoch-seconds") ?? 180));
   const defaultScaleDownEvery = hours >= 0.5 ? 6 : 0;
   const scaleDownEvery = Math.floor(Number(map.get("--scale-down-every") ?? defaultScaleDownEvery));
+  const bootSettleRaw = map.get("--boot-settle-ms");
+  const inZoneDwellRaw = map.get("--in-zone-dwell-ms");
+  const inZoneMoveRaw = map.get("--in-zone-move-ms");
+  const crossMoveRaw = map.get("--cross-move-ms");
+  const patrolPauseRaw = map.get("--patrol-pause-ms");
+  const bootSettleMs = bootSettleRaw !== undefined ? Math.max(0, Math.floor(Number(bootSettleRaw))) : undefined;
+  const inZoneDwellMs = inZoneDwellRaw !== undefined ? Math.max(0, Math.floor(Number(inZoneDwellRaw))) : undefined;
+  const inZoneMoveMs = inZoneMoveRaw !== undefined ? Math.max(150, Math.floor(Number(inZoneMoveRaw))) : undefined;
+  const crossMoveMs = crossMoveRaw !== undefined ? Math.max(150, Math.floor(Number(crossMoveRaw))) : undefined;
+  const patrolPauseMs = patrolPauseRaw !== undefined ? Math.max(200, Math.floor(Number(patrolPauseRaw))) : undefined;
   const shardSoftRaw = map.get("--shard-soft-cap");
   const shardHardRaw = map.get("--shard-hard-cap");
   const shardSoftCap = shardSoftRaw ? Math.floor(Number(shardSoftRaw)) : undefined;
@@ -318,10 +344,16 @@ function parseArgs(argv) {
     profile,
     sshHost,
     remoteRoot,
+    zonePreset,
     hours,
     players,
     epochSeconds,
     scaleDownEvery,
+    bootSettleMs,
+    inZoneDwellMs,
+    inZoneMoveMs,
+    crossMoveMs,
+    patrolPauseMs,
     shardSoftCap,
     shardHardCap,
     cpus,

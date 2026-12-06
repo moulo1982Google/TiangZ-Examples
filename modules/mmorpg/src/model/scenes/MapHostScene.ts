@@ -47,29 +47,7 @@ export class MapHostScene extends EntryScene {
       RuntimeDataPackRegistry.Instance.TryGet(WORLD_TOPOLOGY_PACK_ID),
     );
     if (resolvedTopology && resolvedTopology.customMaps.length > 0) {
-      for (const custom of resolvedTopology.customMaps) {
-        const template = mapContent.Resolve(custom.cloneFromMapConfigId);
-        if (!template) {
-          throw new Error(`world topology customMap ${custom.id} references missing template ${custom.cloneFromMapConfigId}`);
-        }
-        const cold = GameConfigs.MapConfig.TryGet(custom.cloneFromMapConfigId);
-        mapContent.Register(WORLD_TOPOLOGY_PACK_ID, [
-          {
-            id: custom.id,
-            entryPlayersPerTick: template.entryPlayersPerTick,
-            entryQueueCapacity: template.entryQueueCapacity,
-            aoi: template.aoi,
-            spatial: {
-              ...template.spatial,
-              ...(cold?.navigationVersion ? { navigationVersion: cold.navigationVersion } : {}),
-              spawnX: custom.spawnX ?? template.spatial.spawnX,
-              spawnY: custom.spawnY ?? template.spatial.spawnY,
-              spawnZ: custom.spawnZ ?? template.spatial.spawnZ,
-              spawnYaw: custom.spawnYaw ?? template.spatial.spawnYaw,
-            },
-          },
-        ]);
-      }
+      mapContent.RegisterFromTopologyCustomMaps(WORLD_TOPOLOGY_PACK_ID, resolvedTopology.customMaps);
     }
     mapContent.Seal();
     if (resolvedTopology) {

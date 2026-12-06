@@ -286,6 +286,145 @@ describe("WorldZoneTopology and ZoneBoundaryHandoffTracker (L1)", () => {
       // Rejects wrong module identity or unknown fields
       expect(() => ResolveWorldTopologyPack({ ...pack, id: "wrong.id" })).toThrow(/module identity/);
       expect(() => ValidateWorldTopologyPayload({ ...raw, unexpectedField: true })).toThrow(/unknown field/);
+
+      // Validates customMaps entryPlayersPerTick and AOI overrides plus 12-zone 2D/3D dual-axis geometry
+      const twoAxisZones = [
+        ...[1, 2, 11, 12, 13, 14, 15, 16].map((mapConfigId, idx) => {
+          const col = idx % 4;
+          const row = Math.floor(idx / 4);
+          return {
+            worldId: 1,
+            mapConfigId,
+            worldOriginX: col * 104,
+            worldOriginZ: row * 104,
+            coreBounds: {
+              minX: col === 0 ? -74 : col * 104 - 52,
+              maxX: col === 3 ? 385 : col * 104 + 52,
+              minZ: row === 0 ? -74 : row * 104 - 52,
+              maxZ: row === 1 ? 177 : row * 104 + 52,
+            },
+            exitMarginMeters: 4,
+            combatExitMarginMeters: 12,
+            combatGraceHoldMs: 3000,
+            combatGraceMaxMs: 8000,
+            safetyBufferMeters: 6,
+            transitionClearanceMeters: 10,
+          };
+        }),
+        ...[100, 101, 102, 103].map((mapConfigId, idx) => {
+          const col = idx % 2;
+          const row = Math.floor(idx / 2);
+          return {
+            worldId: 2,
+            mapConfigId,
+            worldOriginX: col * 38,
+            worldOriginZ: row * 38,
+            coreBounds: {
+              minX: col === 0 ? -30 : col * 38 - 19,
+              maxX: col === 1 ? 68 : col * 38 + 19,
+              minZ: row === 0 ? -30 : row * 38 - 19,
+              maxZ: row === 1 ? 68 : row * 38 + 19,
+            },
+            exitMarginMeters: 2,
+            combatExitMarginMeters: 4,
+            combatGraceHoldMs: 3000,
+            combatGraceMaxMs: 8000,
+            safetyBufferMeters: 4,
+            transitionClearanceMeters: 0,
+          };
+        }),
+      ];
+      const validated12z = ValidateWorldTopologyPayload({
+        formatVersion: 1,
+        zones: twoAxisZones,
+        customMaps: [
+          {
+            id: 11,
+            cloneFromMapConfigId: 1,
+            entryPlayersPerTick: 4,
+            aoi: {
+              gridSizeCells: 15,
+              enterRangeGrids: 3,
+              detachRangeGrids: 5,
+              tiers: [{ rangeGrids: 3, syncHz: 10 }, { rangeGrids: 5, syncHz: 5 }],
+            },
+          },
+          {
+            id: 101,
+            cloneFromMapConfigId: 100,
+            spawnX: 11,
+            spawnY: 1,
+            spawnZ: 11,
+            entryPlayersPerTick: 4,
+            aoi: {
+              gridSizeCells: 6,
+              enterRangeGrids: 3,
+              detachRangeGrids: 5,
+              tiers: [{ rangeGrids: 3, syncHz: 10 }, { rangeGrids: 5, syncHz: 5 }],
+            },
+          },
+        ],
+      });
+      expect(validated12z.customMaps?.[0]?.entryPlayersPerTick).toBe(4);
+      expect(validated12z.customMaps?.[1]?.aoi?.gridSizeCells).toBe(6);
+
+      const topo12z = new WorldZoneTopology(validated12z.zones);
+      expect(topo12z.AdjacentEdges(1).map((e) => `${e.axis}${e.direction > 0 ? "+" : "-"}:${e.toMapConfigId}`).sort()).toEqual([
+        "x+:2",
+        "z+:13",
+      ]);
+      expect(topo12z.AdjacentEdges(100).map((e) => `${e.axis}${e.direction > 0 ? "+" : "-"}:${e.toMapConfigId}`).sort()).toEqual([
+        "x+:101",
+        "z+:102",
+      ]);
+      expect(() =>
+        topo12z.ValidateSpatialAndContent([
+          ...[1, 2, 11, 12, 13, 14, 15, 16].map((id) => ({
+            mapConfigId: id,
+            spatialMode: SpatialMode.Grid2D,
+            widthCells: 150,
+            depthCells: 150,
+            cellSizeMeters: 1,
+            fixedUpdateMs: 50,
+            contentPoints:
+              id === 1
+                ? [
+                    { label: "monsterArea#10001", localX: 40, localZ: 40 },
+                    { label: "monsterArea#10002", localX: 20, localZ: 20 },
+                  ]
+                : id === 2
+                  ? [{ label: "monsterArea#10003", localX: 24, localZ: 22 }]
+                  : [],
+          })),
+          ...[100, 101, 102, 103].map((id) => ({
+            mapConfigId: id,
+            spatialMode: SpatialMode.NavMesh3D,
+            widthCells: 60,
+            depthCells: 60,
+            cellSizeMeters: 1,
+            fixedUpdateMs: 50,
+          })),
+        ]),
+      ).not.toThrow();
+
+      expect(() =>
+        ValidateWorldTopologyPayload({
+          formatVersion: 1,
+          zones: twoAxisZones,
+          customMaps: [
+            {
+              id: 102,
+              cloneFromMapConfigId: 100,
+              aoi: {
+                gridSizeCells: 6,
+                enterRangeGrids: 4,
+                detachRangeGrids: 5,
+                tiers: [{ rangeGrids: 5, syncHz: 10 }],
+              },
+            },
+          ],
+        }),
+      ).toThrow(/invalid grid\/range\/tiers/);
     } finally {
       WorldTopologyRegistry.Reset();
     }

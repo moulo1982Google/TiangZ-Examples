@@ -718,6 +718,18 @@ export class ZoneBoundaryHandoffTracker {
   }
 }
 
+export interface WorldTopologyCustomMapAoiTierInput {
+  readonly rangeGrids: number;
+  readonly syncHz: number;
+}
+
+export interface WorldTopologyCustomMapAoiInput {
+  readonly gridSizeCells: number;
+  readonly enterRangeGrids: number;
+  readonly detachRangeGrids: number;
+  readonly tiers: readonly WorldTopologyCustomMapAoiTierInput[];
+}
+
 export interface WorldTopologyCustomMapInput {
   readonly id: number;
   readonly cloneFromMapConfigId: number;
@@ -725,6 +737,8 @@ export interface WorldTopologyCustomMapInput {
   readonly spawnY?: number;
   readonly spawnZ?: number;
   readonly spawnYaw?: number;
+  readonly entryPlayersPerTick?: number;
+  readonly aoi?: WorldTopologyCustomMapAoiInput;
 }
 
 export interface WorldTopologyPackPayload {
@@ -741,7 +755,18 @@ export interface ResolvedWorldTopologyPack {
 }
 
 const PACK_TOP_KEYS = new Set(["formatVersion", "zones", "publicMapPolicies", "customMaps"]);
-const CUSTOM_MAP_KEYS = new Set(["id", "cloneFromMapConfigId", "spawnX", "spawnY", "spawnZ", "spawnYaw"]);
+const CUSTOM_MAP_KEYS = new Set([
+  "id",
+  "cloneFromMapConfigId",
+  "spawnX",
+  "spawnY",
+  "spawnZ",
+  "spawnYaw",
+  "entryPlayersPerTick",
+  "aoi",
+]);
+const CUSTOM_MAP_AOI_KEYS = new Set(["gridSizeCells", "enterRangeGrids", "detachRangeGrids", "tiers"]);
+const CUSTOM_MAP_AOI_TIER_KEYS = new Set(["rangeGrids", "syncHz"]);
 const ZONE_KEYS = new Set([
   "worldId",
   "mapConfigId",
@@ -894,6 +919,58 @@ export function ValidateWorldTopologyPayload(value: unknown): WorldTopologyPackP
           throw new Error(`world topology customMaps[${index}].${field} must be finite`);
         }
       }
+      let entryPlayersPerTick: number | undefined;
+      if (entry.entryPlayersPerTick !== undefined) {
+        const rate = entry.entryPlayersPerTick as number;
+        if (!Number.isSafeInteger(rate) || rate <= 0 || rate > 10_000) {
+          throw new Error(`world topology customMaps[${index}].entryPlayersPerTick must be 1..10000`);
+        }
+        entryPlayersPerTick = rate;
+      }
+      let aoi: WorldTopologyCustomMapAoiInput | undefined;
+      if (entry.aoi !== undefined) {
+        const rawAoi = requireObjectWithAllowedKeys(
+          entry.aoi,
+          CUSTOM_MAP_AOI_KEYS,
+          ["gridSizeCells", "enterRangeGrids", "detachRangeGrids", "tiers"],
+          `world topology customMaps[${index}].aoi`,
+        );
+        const gridSizeCells = rawAoi.gridSizeCells as number;
+        const enterRangeGrids = rawAoi.enterRangeGrids as number;
+        const detachRangeGrids = rawAoi.detachRangeGrids as number;
+        if (
+          !Number.isSafeInteger(gridSizeCells) || gridSizeCells <= 0 ||
+          !Number.isSafeInteger(enterRangeGrids) || enterRangeGrids <= 0 || enterRangeGrids % 2 !== 1 ||
+          !Number.isSafeInteger(detachRangeGrids) || detachRangeGrids < enterRangeGrids || detachRangeGrids % 2 !== 1 ||
+          !Array.isArray(rawAoi.tiers) || rawAoi.tiers.length === 0 || rawAoi.tiers.length > 8
+        ) {
+          throw new Error(`world topology customMaps[${index}].aoi has invalid grid/range/tiers`);
+        }
+        const seenRanges = new Set<number>();
+        const tiers = Object.freeze(rawAoi.tiers.map((rawTier, tierIdx) => {
+          const tier = requireObjectWithAllowedKeys(
+            rawTier,
+            CUSTOM_MAP_AOI_TIER_KEYS,
+            ["rangeGrids", "syncHz"],
+            `world topology customMaps[${index}].aoi.tiers[${tierIdx}]`,
+          );
+          const rangeGrids = tier.rangeGrids as number;
+          const syncHz = tier.syncHz as number;
+          if (
+            !Number.isSafeInteger(rangeGrids) || rangeGrids <= 0 || rangeGrids % 2 !== 1 ||
+            seenRanges.has(rangeGrids) ||
+            typeof syncHz !== "number" || !Number.isFinite(syncHz) || syncHz <= 0
+          ) {
+            throw new Error(`world topology customMaps[${index}].aoi.tiers[${tierIdx}] is invalid`);
+          }
+          seenRanges.add(rangeGrids);
+          return Object.freeze({ rangeGrids, syncHz });
+        }));
+        if (Math.max(...tiers.map((t) => t.rangeGrids)) < detachRangeGrids) {
+          throw new Error(`world topology customMaps[${index}].aoi max tier rangeGrids must be >= detachRangeGrids`);
+        }
+        aoi = Object.freeze({ gridSizeCells, enterRangeGrids, detachRangeGrids, tiers });
+      }
       seenCustom.add(id);
       return Object.freeze({
         id,
@@ -902,6 +979,8 @@ export function ValidateWorldTopologyPayload(value: unknown): WorldTopologyPackP
         ...(entry.spawnY !== undefined ? { spawnY: entry.spawnY as number } : {}),
         ...(entry.spawnZ !== undefined ? { spawnZ: entry.spawnZ as number } : {}),
         ...(entry.spawnYaw !== undefined ? { spawnYaw: entry.spawnYaw as number } : {}),
+        ...(entryPlayersPerTick !== undefined ? { entryPlayersPerTick } : {}),
+        ...(aoi !== undefined ? { aoi } : {}),
       });
     }));
   }

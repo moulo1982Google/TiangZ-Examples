@@ -54,3 +54,16 @@ npm run soak:seamless:220 -- --start --hours 8 --players 24 --confirm run-isolat
 npm run soak:seamless:220 -- --status
 npm run soak:seamless:220 -- --stop
 ```
+
+## 4. 512 玩家 12-Zone（单进程 70%–80% CPU）预设命令
+
+- `--zone-preset 12z`：启用 8 个 2D Zone（`1,2,11..16`）+ 4 个 3D Zone（`100..103`）的双轴网格与分级 AOI/入图速率覆写，默认参数在 `220` 已实测校准为 `inZoneDwellMs=36000`、`patrolPauseMs=6000`、`inZoneMoveMs=2000`、`crossMoveMs=600`、`bootSettleMs=16000`（单进程 release 中位 CPU `78.9%`）。
+
+```powershell
+# 220 Docker release 2 小时 512 人长稳（70%–80% 目标水位）
+npm run soak:seamless:220 -- --start --profile release --topology single-process --zone-preset 12z --hours 2 --players 512 --epoch-seconds 180 --scale-down-every 6 --cpus 12 --memory 8g --confirm run-isolated-b1-soak-on-220
+
+# 本地开发机跑同模型（强单核对比延迟基线）或加压到 1024 人
+node perf/chaos/run_seamless_b1_soak.mjs --run --profile release --topology single-process --zone-preset 12z --players 512 --seconds 600 --epoch-seconds 180 --scale-down-every 0 --confirm run-isolated-seamless-b1-soak
+node perf/chaos/run_seamless_b1_soak.mjs --run --profile release --topology single-process --zone-preset 12z --players 1024 --shard-soft-cap 48 --shard-hard-cap 64 --in-zone-dwell-ms 4500 --patrol-pause-ms 2400 --seconds 600 --epoch-seconds 180 --scale-down-every 0 --confirm run-isolated-seamless-b1-soak
+```

@@ -17,10 +17,15 @@ const plan = {
   mode: options.mode,
   profile: options.profile,
   topology: options.topology,
+  zonePreset: options.zonePreset,
   players: options.players,
   totalSeconds: options.seconds,
   epochSeconds: options.epochSeconds,
   scaleDownEvery: options.scaleDownEvery,
+  bootSettleMs: options.bootSettleMs,
+  inZoneDwellMs: options.inZoneDwellMs,
+  inZoneMoveMs: options.inZoneMoveMs,
+  crossMoveMs: options.crossMoveMs,
   shardSoftCap: options.shardSoftCap ?? null,
   shardHardCap: options.shardHardCap ?? null,
   injectFaults: options.injectFaults,
@@ -30,10 +35,16 @@ const plan = {
     maxLogsMb: options.maxLogsMb,
   },
   dbProxyEndpoint: options.dbProxyEndpoint ?? null,
-  worlds: [
-    "World 1 (Grid2D): Map 1 [origin (0,0)] <-> Map 2 [origin (104,0)], seam worldX=52",
-    "World 2 (NavMesh3D): Map 100 [origin (0,0)] <-> Map 101 [origin (38,0)], seam worldX=19",
-  ],
+  worlds:
+    options.zonePreset === "12z"
+      ? [
+          "World 1 (Grid2D 2x4, 8 Zones: Maps 1,2,11..16, step=104m, seams X=52/156/260 Z=52)",
+          "World 2 (NavMesh3D 2x2, 4 Zones: Maps 100..103, step=38m, seams X=19 Z=19)",
+        ]
+      : [
+          "World 1 (Grid2D): Map 1 [origin (0,0)] <-> Map 2 [origin (104,0)], seam worldX=52",
+          "World 2 (NavMesh3D): Map 100 [origin (0,0)] <-> Map 101 [origin (38,0)], seam worldX=19",
+        ],
   invariantsChecked: [
     "handoff_epoch_monotonic",
     "world_coord_continuity_no_snapback",
@@ -90,16 +101,22 @@ const baseConfig = JSON.parse(await readFile(path.join(packageRoot, "configs/loc
 const dataPackSources = [];
 for (const src of baseConfig.process.dataPacks?.sources ?? []) {
   const resolved = path.resolve(packageRoot, "configs/local", src);
-  if ((options.shardSoftCap || options.shardHardCap) && resolved.includes(`world-topology${path.sep}runtime.pack.json`)) {
+  if (
+    (options.zonePreset === "12z" || options.shardSoftCap || options.shardHardCap) &&
+    resolved.includes(`world-topology${path.sep}runtime.pack.json`)
+  ) {
     const pack = JSON.parse(await readFile(resolved, "utf8"));
-    if (Array.isArray(pack.payload?.publicMapPolicies)) {
+    if (options.zonePreset === "12z") {
+      pack.payload = buildTwelveZoneTopologyPayload(options.shardSoftCap, options.shardHardCap);
+      pack.source = "perf/chaos/run_seamless_b1_soak.mjs#12z";
+    } else if (Array.isArray(pack.payload?.publicMapPolicies)) {
       pack.payload.publicMapPolicies = pack.payload.publicMapPolicies.map((policy) => {
         const maxPlayers = options.shardHardCap ?? policy.maxPlayers;
         const softMaxPlayers = Math.min(maxPlayers, options.shardSoftCap ?? policy.softMaxPlayers ?? maxPlayers);
         return { ...policy, softMaxPlayers, maxPlayers };
       });
-      pack.contentHash = createHash("sha256").update(JSON.stringify(pack.payload)).digest("hex");
     }
+    pack.contentHash = createHash("sha256").update(JSON.stringify(pack.payload)).digest("hex");
     const overrideDir = path.join(runDir, "configs/world-topology");
     await mkdir(overrideDir, { recursive: true });
     const overridePath = path.join(overrideDir, "runtime.pack.json");
@@ -310,7 +327,7 @@ async function sampleResources() {
   let totalOpenFds = 0;
   for (const proc of processes.values()) {
     if (!proc.child?.pid || proc.exited) continue;
-    totalRssBytes += await readProcessRssBytes(proc.child.pid);
+    totalRssBytes += await readProcessRssBytes(proc);
     totalOpenFds += await readProcessOpenFdCount(proc.child.pid);
   }
   const logsBytes = await readDirectorySizeBytes(path.join(runDir, "logs"));
@@ -458,6 +475,11 @@ let fatalError = null;
 try {
   await waitAllReady();
   await logEvent({ type: "cluster_ready", processCount: processes.size, loginMgrPort });
+  if (options.bootSettleMs > 0) {
+    // Allow MapManager's 15s startup publicRecoveryReadyAt window to clear before spawning staggered players.
+    await sleep(options.bootSettleMs);
+    await logEvent({ type: "cluster_boot_settled", settledMs: options.bootSettleMs });
+  }
   await sampleResources();
   await sampleProcessMetrics();
   metricsSamplerTimer = setInterval(() => {
@@ -466,6 +488,9 @@ try {
 
   while (!stopping && !existsSync(stopMarkerPath) && Date.now() < deadlineAt) {
     const remainingSec = Math.max(5, Math.floor((deadlineAt - Date.now()) / 1_000));
+    if (options.seconds >= 60 && epochsCompleted + epochsFailed >= 1 && remainingSec < Math.min(options.epochSeconds, 35)) {
+      break;
+    }
     const epochDuration = Math.min(options.epochSeconds, remainingSec);
     const epochNo = epochsCompleted + epochsFailed + 1;
     const reloginCheck = options.topology === "single-process" || Boolean(options.dbProxyEndpoint);
@@ -481,20 +506,44 @@ try {
       }
     }, 500);
 
+    let globalOffset = 0;
+    let offset2d = 0;
+    let offset3d = 0;
+    const shardSpecs = workerGroups.map((groupPlayers, shardIdx) => {
+      const includeLegacy = shardIdx === 0 && groupPlayers >= 6;
+      const legacyCount = includeLegacy ? 1 : 0;
+      const nav3dCount = Math.max(1, Math.floor((groupPlayers - legacyCount) / 3));
+      const grid2dCount = Math.max(1, groupPlayers - legacyCount - nav3dCount);
+      const spec = { groupPlayers, shardIdx, includeLegacy, globalOffset, offset2d, offset3d };
+      globalOffset += groupPlayers;
+      offset2d += grid2dCount;
+      offset3d += nav3dCount;
+      return spec;
+    });
+
     const shardResults = await Promise.all(
-      workerGroups.map((groupPlayers, shardIdx) => {
+      shardSpecs.map((spec) => {
         const accountPrefix =
-          workerGroups.length === 1 ? `b1s_${startedAt.toString(36)}` : `b1s_${startedAt.toString(36)}_w${shardIdx}`;
+          workerGroups.length === 1 ? `b1s_${startedAt.toString(36)}` : `b1s_${startedAt.toString(36)}_w${spec.shardIdx}`;
         const workloadArgs = [
           path.join(runDir, "workload.cjs"),
           "--host", "127.0.0.1",
           "--port", String(loginMgrPort),
-          "--players", String(groupPlayers),
+          "--zone-preset", options.zonePreset,
+          "--players", String(spec.groupPlayers),
+          "--total-players", String(options.players),
+          "--offset-2d", String(spec.offset2d),
+          "--offset-3d", String(spec.offset3d),
+          "--global-offset", String(spec.globalOffset),
+          "--in-zone-dwell-ms", String(options.inZoneDwellMs),
+          "--in-zone-move-ms", String(options.inZoneMoveMs),
+          "--cross-move-ms", String(options.crossMoveMs),
+          "--patrol-pause-ms", String(options.patrolPauseMs),
           "--duration", String(epochDuration),
           "--epoch", String(epochNo),
           "--account-prefix", accountPrefix,
-          "--include-legacy", String(shardIdx === 0),
-          "--relogin-check", String(reloginCheck && shardIdx === 0),
+          "--include-legacy", String(spec.includeLegacy),
+          "--relogin-check", String(reloginCheck && spec.shardIdx === 0),
         ];
         return new Promise((resolve) => {
           let stdout = "";
@@ -505,20 +554,20 @@ try {
             stdio: ["ignore", "pipe", "pipe"],
           });
           activeWorkers.add(worker);
-          worker.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
-          worker.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+          worker.stdout.on("data", (c) => { stdout = (stdout + c.toString("utf8")).slice(-64 * 1024); });
+          worker.stderr.on("data", (c) => { stderr = (stderr + c.toString("utf8")).slice(-64 * 1024); });
           const hardTimer = setTimeout(() => worker.kill("SIGTERM"), (epochDuration + 60) * 1_000);
           worker.once("exit", (code) => {
             activeWorkers.delete(worker);
             clearTimeout(hardTimer);
             const jsonLine = stdout.split(/\r?\n/).findLast((l) => l.startsWith("SOAK_EPOCH_JSON "));
             const parsed = jsonLine ? JSON.parse(jsonLine.slice("SOAK_EPOCH_JSON ".length)) : null;
-            resolve({ code: code ?? 1, parsed, stdout, stderr, shardIdx });
+            resolve({ code: code ?? 1, parsed, stdout, stderr, shardIdx: spec.shardIdx });
           });
           worker.once("error", (err) => {
             activeWorkers.delete(worker);
             clearTimeout(hardTimer);
-            resolve({ code: 1, parsed: null, stdout, stderr: err.message, shardIdx });
+            resolve({ code: 1, parsed: null, stdout, stderr: err.message, shardIdx: spec.shardIdx });
           });
         });
       }),
@@ -608,6 +657,7 @@ try {
       const probeArgs = [
         path.join(runDir, "workload.cjs"),
         "--mode", "scale-down-probe",
+        "--zone-preset", options.zonePreset,
         "--host", "127.0.0.1",
         "--port", String(loginMgrPort),
         "--account-prefix", options.players > 64 ? `b1s_${startedAt.toString(36)}_w0` : `b1s_${startedAt.toString(36)}`,
@@ -871,7 +921,9 @@ function computeTheilSenBytesPerHour(samples) {
   return slopes[Math.floor(slopes.length / 2)];
 }
 
-async function readProcessRssBytes(pid) {
+async function readProcessRssBytes(proc) {
+  const pid = proc.child?.pid;
+  if (!pid) return 0;
   if (process.platform === "linux") {
     try {
       const status = await readFile(`/proc/${pid}/status`, "utf8");
@@ -881,7 +933,14 @@ async function readProcessRssBytes(pid) {
       return 0;
     }
   }
-  return 0;
+  try {
+    const res = await fetch(`http://127.0.0.1:${proc.healthPort}/metrics`, { signal: AbortSignal.timeout(1_500) });
+    if (!res.ok) return 0;
+    const values = parsePrometheusGauges(await res.text());
+    return values.tiangz_process_rss_bytes ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function readProcessOpenFdCount(pid) {
@@ -921,7 +980,7 @@ function roundMb(bytes) {
 
 function buildWorkerPlayerGroups(totalPlayers, maxPerWorker) {
   if (totalPlayers <= maxPerWorker) return [totalPlayers];
-  const workerCount = Math.min(8, Math.ceil(totalPlayers / maxPerWorker));
+  const workerCount = Math.min(16, Math.ceil(totalPlayers / maxPerWorker));
   const base = Math.floor(totalPlayers / workerCount);
   const rem = totalPlayers % workerCount;
   const groups = [];
@@ -929,6 +988,104 @@ function buildWorkerPlayerGroups(totalPlayers, maxPerWorker) {
     groups.push(base + (i < rem ? 1 : 0));
   }
   return groups;
+}
+
+function buildTwelveZoneTopologyPayload(shardSoftCap, shardHardCap) {
+  const mapIds2d = [1, 2, 11, 12, 13, 14, 15, 16];
+  const mapIds3d = [100, 101, 102, 103];
+  const aoi2dLow = {
+    gridSizeCells: 15,
+    enterRangeGrids: 3,
+    detachRangeGrids: 5,
+    tiers: [{ rangeGrids: 3, syncHz: 10 }, { rangeGrids: 5, syncHz: 5 }],
+  };
+  const aoi3dTight = {
+    gridSizeCells: 6,
+    enterRangeGrids: 3,
+    detachRangeGrids: 5,
+    tiers: [{ rangeGrids: 3, syncHz: 10 }, { rangeGrids: 5, syncHz: 5 }],
+  };
+  return {
+    formatVersion: 1,
+    customMaps: [
+      ...[11, 12, 13, 14, 15, 16].map((id) => ({
+        id,
+        cloneFromMapConfigId: 1,
+        entryPlayersPerTick: 4,
+        aoi: aoi2dLow,
+      })),
+      ...[101, 102, 103].map((id, idx) => ({
+        id,
+        cloneFromMapConfigId: 100,
+        spawnX: 11.5,
+        spawnY: 1,
+        spawnZ: idx === 0 ? 11.5 : -11.5,
+        spawnYaw: 0,
+        entryPlayersPerTick: 4,
+        aoi: aoi3dTight,
+      })),
+    ],
+    zones: [
+      ...mapIds2d.map((mapConfigId, idx) => {
+        const col = idx % 4;
+        const row = Math.floor(idx / 4);
+        return {
+          worldId: 1,
+          mapConfigId,
+          worldOriginX: col * 104,
+          worldOriginY: 0,
+          worldOriginZ: row * 104,
+          coreBounds: {
+            minX: col === 0 ? -74 : col * 104 - 52,
+            maxX: col === 3 ? 385 : col * 104 + 52,
+            minZ: row === 0 ? -74 : row * 104 - 52,
+            maxZ: row === 1 ? 177 : row * 104 + 52,
+          },
+          exitMarginMeters: 4,
+          combatExitMarginMeters: 12,
+          combatGraceHoldMs: 3000,
+          combatGraceMaxMs: 8000,
+          safetyBufferMeters: 6,
+          transitionClearanceMeters: 10,
+        };
+      }),
+      ...mapIds3d.map((mapConfigId, idx) => {
+        const col = idx % 2;
+        const row = Math.floor(idx / 2);
+        return {
+          worldId: 2,
+          mapConfigId,
+          worldOriginX: col * 38,
+          worldOriginY: 0,
+          worldOriginZ: row * 38,
+          coreBounds: {
+            minX: col === 0 ? -30 : col * 38 - 19,
+            maxX: col === 1 ? 68 : col * 38 + 19,
+            minZ: row === 0 ? -30 : row * 38 - 19,
+            maxZ: row === 1 ? 68 : row * 38 + 19,
+          },
+          exitMarginMeters: 2,
+          combatExitMarginMeters: 4,
+          combatGraceHoldMs: 3000,
+          combatGraceMaxMs: 8000,
+          safetyBufferMeters: 4,
+          transitionClearanceMeters: 0,
+        };
+      }),
+    ],
+    publicMapPolicies: [
+      ...mapIds2d.map((mapConfigId) => {
+        const maxPlayers = shardHardCap ?? 40;
+        const softMaxPlayers = Math.min(maxPlayers, shardSoftCap ?? 28);
+        return { mapConfigId, softMaxPlayers, maxPlayers, minChannels: 1, idleTimeoutMs: 60_000 };
+      }),
+      ...mapIds3d.map((mapConfigId) => {
+        const maxPlayers = shardHardCap ?? 30;
+        const softMaxPlayers = Math.min(maxPlayers, shardSoftCap ?? 20);
+        return { mapConfigId, softMaxPlayers, maxPlayers, minChannels: 1, idleTimeoutMs: 60_000 };
+      }),
+    ],
+  };
 }
 
 function aggregateEpochShardResults(epochNo, totalPlayers, shardResults) {
@@ -1182,6 +1339,11 @@ function parseOptions(argv) {
   if (!["debug", "release"].includes(profile)) {
     throw new Error("--profile must be debug or release");
   }
+  const zonePreset = map.get("--zone-preset") ?? "2x2";
+  if (!["2x2", "12z"].includes(zonePreset)) {
+    throw new Error("--zone-preset must be 2x2 or 12z");
+  }
+  const is12z = zonePreset === "12z";
   const seconds = Math.max(10, Number(map.get("--seconds") ?? (isSmoke ? 25 : 3_600)));
   const defaultScaleDownEvery = !isSmoke && seconds >= 1_800 ? 6 : 0;
   const defaultMaxRssSlope = topology === "multi-process" ? 5 : 2;
@@ -1191,10 +1353,16 @@ function parseOptions(argv) {
     mode,
     profile,
     topology,
+    zonePreset,
     players: Math.max(2, Number(map.get("--players") ?? (isSmoke ? 6 : 24))),
     seconds,
     epochSeconds: Math.max(10, Number(map.get("--epoch-seconds") ?? (isSmoke ? 25 : 180))),
     scaleDownEvery: Math.max(0, Math.floor(Number(map.get("--scale-down-every") ?? defaultScaleDownEvery))),
+    bootSettleMs: Math.max(0, Math.floor(Number(map.get("--boot-settle-ms") ?? (is12z && !isSmoke ? 16_000 : 0)))),
+    inZoneDwellMs: Math.max(0, Math.floor(Number(map.get("--in-zone-dwell-ms") ?? (is12z ? 36_000 : 0)))),
+    inZoneMoveMs: Math.max(150, Math.floor(Number(map.get("--in-zone-move-ms") ?? (is12z ? 2_000 : 350)))),
+    crossMoveMs: Math.max(150, Math.floor(Number(map.get("--cross-move-ms") ?? (is12z ? 600 : 350)))),
+    patrolPauseMs: Math.max(200, Math.floor(Number(map.get("--patrol-pause-ms") ?? (is12z ? 6_000 : 1_200)))),
     shardSoftCap: shardSoftRaw ? Math.max(1, Math.floor(Number(shardSoftRaw))) : undefined,
     shardHardCap: shardHardRaw ? Math.max(1, Math.floor(Number(shardHardRaw))) : undefined,
     maxRssSlopeMbPerHour: Math.max(0.5, Number(map.get("--max-rss-slope-mb-h") ?? defaultMaxRssSlope)),
