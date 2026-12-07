@@ -223,38 +223,59 @@ class ProtoReader:
 
 	var data: PackedByteArray
 	var offset: int = 0
+	var corrupted: bool = false
 
 	func _init(bytes: PackedByteArray = PackedByteArray()) -> void:
 		data = bytes
 
+	func _fail(reason: String) -> void:
+		offset = data.size()
+		if corrupted:
+			return
+		corrupted = true
+		push_error("ProtoReader: " + reason)
+
 	func eof() -> bool:
-		return offset >= data.size()
+		return corrupted or offset >= data.size()
 
 	func tag() -> Dictionary:
 		var value := varint()
-		return {"field": value >> 3, "wire": value & 7}
+		if corrupted:
+			return {"field": 0, "wire": 0}
+		var field := value >> 3
+		if field <= 0:
+			_fail("invalid protobuf field number: %d" % field)
+			return {"field": 0, "wire": 0}
+		return {"field": field, "wire": value & 7}
 
 	func varint() -> int:
 		var value: int = 0
 		var shift: int = 0
-		while offset < data.size() and shift <= 63:
+		while shift <= 63:
+			if offset >= data.size():
+				_fail("truncated varint")
+				return 0
 			var current := int(data[offset])
 			offset += 1
+			if shift == 63 and current > 1:
+				_fail("varint overflow")
+				return 0
 			value |= (current & 0x7f) << shift
 			if (current & 0x80) == 0:
 				return value
 			shift += 7
-		return value
+		_fail("varint too long")
+		return 0
 
 	func sint32() -> int:
-		var value := varint()
+		var value := varint() & 0xffffffff
 		return (value >> 1) ^ -(value & 1)
 
 	func uint32() -> int:
 		return varint() & 0xffffffff
 
 	func int32() -> int:
-		var value := varint()
+		var value := varint() & 0xffffffff
 		if value & 0x80000000:
 			return value - 0x100000000
 		return value
@@ -273,13 +294,18 @@ class ProtoReader:
 
 	func bytes_value() -> PackedByteArray:
 		var length := varint()
+		if corrupted:
+			return PackedByteArray()
+		if length < 0 or length > data.size() - offset:
+			_fail("invalid length-delimited field length: %d" % length)
+			return PackedByteArray()
 		var start := offset
-		offset = mini(offset + length, data.size())
+		offset += length
 		return data.slice(start, offset)
 
 	func float32() -> float:
-		if offset + 4 > data.size():
-			offset = data.size()
+		if 4 > data.size() - offset:
+			_fail("truncated float32")
 			return 0.0
 		var buffer := StreamPeerBuffer.new()
 		buffer.big_endian = false
@@ -288,8 +314,8 @@ class ProtoReader:
 		return buffer.get_float()
 
 	func float64() -> float:
-		if offset + 8 > data.size():
-			offset = data.size()
+		if 8 > data.size() - offset:
+			_fail("truncated float64")
 			return 0.0
 		var buffer := StreamPeerBuffer.new()
 		buffer.big_endian = false
@@ -302,14 +328,25 @@ class ProtoReader:
 			0:
 				varint()
 			1:
-				offset = mini(offset + 8, data.size())
+				if 8 > data.size() - offset:
+					_fail("truncated 64-bit field")
+					return
+				offset += 8
 			2:
 				var length := varint()
-				offset = mini(offset + length, data.size())
+				if corrupted:
+					return
+				if length < 0 or length > data.size() - offset:
+					_fail("invalid skipped length-delimited field length: %d" % length)
+					return
+				offset += length
 			5:
-				offset = mini(offset + 4, data.size())
+				if 4 > data.size() - offset:
+					_fail("truncated 32-bit field")
+					return
+				offset += 4
 			_:
-				offset = data.size()
+				_fail("unsupported protobuf wire type: %d" % wire)
 
 static func frame(msg_code: int, payload: PackedByteArray) -> PackedByteArray:
 	var result := PackedByteArray()
@@ -380,7 +417,7 @@ static func varint(out: PackedByteArray, value: int) -> void:
 		for _index in range(9):
 			out.append(int(current & 0x7f) | 0x80)
 			current >>= 7
-		out.append(int(current) & 0x7f)
+		out.append(int(current) & 0x01)
 		return
 	while current >= 0x80:
 		out.append(int(current & 0x7f) | 0x80)
@@ -391,8 +428,13 @@ static func decode_rpc_id(payload: PackedByteArray) -> int:
 	var reader := ProtoReader.new(payload)
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return 0
 		if tag.field == 90 and tag.wire == 0:
-			return reader.varint()
+			var rpc_id := reader.varint()
+			if reader.corrupted:
+				return 0
+			return rpc_id
 		reader.skip(tag.wire)
 	return 0
 
@@ -401,15 +443,28 @@ static func decode_error(payload: PackedByteArray) -> Dictionary:
 	var result := {"rpc_id": 0, "error": 0, "message": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			break
 		match tag.field:
 			90:
-				result.rpc_id = reader.varint()
+				if tag.wire == 0:
+					result.rpc_id = reader.varint()
+				else:
+					reader.skip(tag.wire)
 			91:
-				result.error = reader.varint()
+				if tag.wire == 0:
+					result.error = reader.varint()
+				else:
+					reader.skip(tag.wire)
 			92:
-				result.message = reader.string_value()
+				if tag.wire == 2:
+					result.message = reader.string_value()
+				else:
+					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {"rpc_id": result.rpc_id, "error": 1004, "message": "corrupted protobuf payload", "corrupted": true}
 	return result
 
 static func encode_b2b_runtime_ping_request(value: Dictionary) -> PackedByteArray:
@@ -422,9 +477,17 @@ static func encode_b2b_runtime_ping_request(value: Dictionary) -> PackedByteArra
 
 static func decode_b2b_runtime_ping_request(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_b2b_runtime_ping_request_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_b2b_runtime_ping_request_from(reader: ProtoReader) -> Dictionary:
 	var result := {"seq": 0, "delay_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -443,6 +506,8 @@ static func decode_b2b_runtime_ping_request(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_b2b_runtime_ping_response(value: Dictionary) -> PackedByteArray:
@@ -455,9 +520,17 @@ static func encode_b2b_runtime_ping_response(value: Dictionary) -> PackedByteArr
 
 static func decode_b2b_runtime_ping_response(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_b2b_runtime_ping_response_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_b2b_runtime_ping_response_from(reader: ProtoReader) -> Dictionary:
 	var result := {"seq": 0, "server_concurrency": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -486,6 +559,8 @@ static func decode_b2b_runtime_ping_response(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_buff_detail_view(value: Dictionary) -> PackedByteArray:
@@ -502,9 +577,17 @@ static func encode_buff_detail_view(value: Dictionary) -> PackedByteArray:
 
 static func decode_buff_detail_view(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_buff_detail_view_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_buff_detail_view_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "buff_instance_id": 0, "absorb_remaining": 0, "revision": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -528,6 +611,8 @@ static func decode_buff_detail_view(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_buff_public_view(value: Dictionary) -> PackedByteArray:
@@ -548,9 +633,17 @@ static func encode_buff_public_view(value: Dictionary) -> PackedByteArray:
 
 static func decode_buff_public_view(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_buff_public_view_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_buff_public_view_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "buff_instance_id": 0, "buff_config_id": 0, "stacks": 0, "expire_time_ms": 0, "revision": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -584,6 +677,8 @@ static func decode_buff_public_view(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_buff_transfer_snapshot(value: Dictionary) -> PackedByteArray:
@@ -628,9 +723,17 @@ static func encode_buff_transfer_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_buff_transfer_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_buff_transfer_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_buff_transfer_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"buff_instance_id": 0, "buff_config_id": 0, "stacks": 0, "applied_at_ms": 0, "expire_time_ms": 0, "tick_interval_ms": 0, "next_tick_at_ms": 0, "revision": 0, "source_unit_id": 0, "source_ability_id": 0, "conflict_priority": 0, "damage_absorber_remaining": 0, "add_action_type": 0, "add_action_params": [], "tick_action_type": 0, "tick_action_params": [], "remove_action_type": 0, "remove_action_params": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -724,6 +827,8 @@ static func decode_buff_transfer_snapshot(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_enter_map(value: Dictionary) -> PackedByteArray:
@@ -736,9 +841,17 @@ static func encode_c2g_enter_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_enter_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_enter_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_id": 0, "map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -757,6 +870,8 @@ static func decode_c2g_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_enter_public_map(value: Dictionary) -> PackedByteArray:
@@ -769,9 +884,17 @@ static func encode_c2g_enter_public_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_enter_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_enter_public_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_enter_public_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_config_id": 0, "preferred_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -790,6 +913,8 @@ static func decode_c2g_enter_public_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_enter_starter_dungeon(value: Dictionary) -> PackedByteArray:
@@ -800,9 +925,17 @@ static func encode_c2g_enter_starter_dungeon(value: Dictionary) -> PackedByteArr
 
 static func decode_c2g_enter_starter_dungeon(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_enter_starter_dungeon_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_enter_starter_dungeon_from(reader: ProtoReader) -> Dictionary:
 	var result := {"operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -816,6 +949,8 @@ static func decode_c2g_enter_starter_dungeon(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_list_public_maps(value: Dictionary) -> PackedByteArray:
@@ -826,9 +961,17 @@ static func encode_c2g_list_public_maps(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_list_public_maps(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_list_public_maps_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_list_public_maps_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_config_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -842,6 +985,8 @@ static func decode_c2g_list_public_maps(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_login_gate(value: Dictionary) -> PackedByteArray:
@@ -858,9 +1003,17 @@ static func encode_c2g_login_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_login_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_login_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_login_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "token": "", "character_id": 0, "supports_seamless_handoff": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -889,6 +1042,8 @@ static func decode_c2g_login_gate(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_logout_character(value: Dictionary) -> PackedByteArray:
@@ -899,9 +1054,17 @@ static func encode_c2g_logout_character(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_logout_character(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_logout_character_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_logout_character_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -915,6 +1078,8 @@ static func decode_c2g_logout_character(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_map_capacity_enter(value: Dictionary) -> PackedByteArray:
@@ -931,9 +1096,17 @@ static func encode_c2g_map_capacity_enter(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_map_capacity_enter(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_map_capacity_enter_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_map_capacity_enter_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_id": 0, "player_index": 0, "layout": 0, "entry_sync_mode": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -962,6 +1135,8 @@ static func decode_c2g_map_capacity_enter(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_map_snapshot_ready(value: Dictionary) -> PackedByteArray:
@@ -974,9 +1149,17 @@ static func encode_c2g_map_snapshot_ready(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_map_snapshot_ready(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_map_snapshot_ready_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_map_snapshot_ready_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "expected_map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -995,6 +1178,8 @@ static func decode_c2g_map_snapshot_ready(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_ping(_value: Dictionary) -> PackedByteArray:
@@ -1003,9 +1188,17 @@ static func encode_c2g_ping(_value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_ping(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_ping_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_ping_from(reader: ProtoReader) -> Dictionary:
 	var result := {}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			90:
 				if tag.wire == 0:
@@ -1014,6 +1207,8 @@ static func decode_c2g_ping(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2g_sync_party_shard(value: Dictionary) -> PackedByteArray:
@@ -1024,9 +1219,17 @@ static func encode_c2g_sync_party_shard(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2g_sync_party_shard(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2g_sync_party_shard_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2g_sync_party_shard_from(reader: ProtoReader) -> Dictionary:
 	var result := {"party_namespace": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -1040,6 +1243,8 @@ static func decode_c2g_sync_party_shard(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_accept_quest(value: Dictionary) -> PackedByteArray:
@@ -1052,9 +1257,17 @@ static func encode_c2m_accept_quest(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_accept_quest(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_accept_quest_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_accept_quest_from(reader: ProtoReader) -> Dictionary:
 	var result := {"quest_config_id": 0, "npc_unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1073,6 +1286,8 @@ static func decode_c2m_accept_quest(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_attack_monster(value: Dictionary) -> PackedByteArray:
@@ -1083,9 +1298,17 @@ static func encode_c2m_attack_monster(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_attack_monster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_attack_monster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_attack_monster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1099,6 +1322,8 @@ static func decode_c2m_attack_monster(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_buy_npc_shop_item(value: Dictionary) -> PackedByteArray:
@@ -1115,9 +1340,17 @@ static func encode_c2m_buy_npc_shop_item(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_buy_npc_shop_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_buy_npc_shop_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_buy_npc_shop_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0, "item_config_id": 0, "count": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1146,6 +1379,8 @@ static func decode_c2m_buy_npc_shop_item(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_cancel_player_trade(value: Dictionary) -> PackedByteArray:
@@ -1156,9 +1391,17 @@ static func encode_c2m_cancel_player_trade(value: Dictionary) -> PackedByteArray
 
 static func decode_c2m_cancel_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_cancel_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_cancel_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -1172,6 +1415,8 @@ static func decode_c2m_cancel_player_trade(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_cancel_skill(value: Dictionary) -> PackedByteArray:
@@ -1184,9 +1429,17 @@ static func encode_c2m_cancel_skill(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_cancel_skill(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_cancel_skill_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_cancel_skill_from(reader: ProtoReader) -> Dictionary:
 	var result := {"skill_id": 0, "cast_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1205,6 +1458,8 @@ static func decode_c2m_cancel_skill(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_cast_skill(value: Dictionary) -> PackedByteArray:
@@ -1217,9 +1472,17 @@ static func encode_c2m_cast_skill(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_cast_skill(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_cast_skill_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_cast_skill_from(reader: ProtoReader) -> Dictionary:
 	var result := {"skill_id": 0, "target_unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1238,6 +1501,8 @@ static func decode_c2m_cast_skill(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_command_owned_unit(value: Dictionary) -> PackedByteArray:
@@ -1254,9 +1519,17 @@ static func encode_c2m_command_owned_unit(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_command_owned_unit(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_command_owned_unit_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_command_owned_unit_from(reader: ProtoReader) -> Dictionary:
 	var result := {"owned_unit_id": 0, "command": 0, "target_unit_id": 0, "ability_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1285,6 +1558,8 @@ static func decode_c2m_command_owned_unit(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_complete_quest(value: Dictionary) -> PackedByteArray:
@@ -1299,9 +1574,17 @@ static func encode_c2m_complete_quest(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_complete_quest(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_complete_quest_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_complete_quest_from(reader: ProtoReader) -> Dictionary:
 	var result := {"quest_config_id": 0, "npc_unit_id": 0, "reward_choice_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1325,6 +1608,8 @@ static func decode_c2m_complete_quest(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_confirm_player_trade(value: Dictionary) -> PackedByteArray:
@@ -1335,9 +1620,17 @@ static func encode_c2m_confirm_player_trade(value: Dictionary) -> PackedByteArra
 
 static func decode_c2m_confirm_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_confirm_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_confirm_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -1351,6 +1644,8 @@ static func decode_c2m_confirm_player_trade(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_find_path(value: Dictionary) -> PackedByteArray:
@@ -1371,9 +1666,17 @@ static func encode_c2m_find_path(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_find_path(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_find_path_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_find_path_from(reader: ProtoReader) -> Dictionary:
 	var result := {"start_x": 0.0, "start_y": 0.0, "start_z": 0.0, "target_x": 0.0, "target_y": 0.0, "target_z": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 5:
@@ -1412,6 +1715,8 @@ static func decode_c2m_find_path(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_inspect_loot_monster(value: Dictionary) -> PackedByteArray:
@@ -1422,9 +1727,17 @@ static func encode_c2m_inspect_loot_monster(value: Dictionary) -> PackedByteArra
 
 static func decode_c2m_inspect_loot_monster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_inspect_loot_monster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_inspect_loot_monster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1438,6 +1751,8 @@ static func decode_c2m_inspect_loot_monster(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_invoke_unit_action(value: Dictionary) -> PackedByteArray:
@@ -1456,9 +1771,17 @@ static func encode_c2m_invoke_unit_action(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_invoke_unit_action(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_invoke_unit_action_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_invoke_unit_action_from(reader: ProtoReader) -> Dictionary:
 	var result := {"namespace": "", "action": "", "version": 0, "operation_id": "", "payload": PackedByteArray()}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -1492,6 +1815,8 @@ static func decode_c2m_invoke_unit_action(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_learn_trainer_skill(value: Dictionary) -> PackedByteArray:
@@ -1506,9 +1831,17 @@ static func encode_c2m_learn_trainer_skill(value: Dictionary) -> PackedByteArray
 
 static func decode_c2m_learn_trainer_skill(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_learn_trainer_skill_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_learn_trainer_skill_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0, "skill_config_id": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1532,6 +1865,8 @@ static func decode_c2m_learn_trainer_skill(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_loot_monster(value: Dictionary) -> PackedByteArray:
@@ -1548,9 +1883,17 @@ static func encode_c2m_loot_monster(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_loot_monster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_loot_monster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_loot_monster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_id": 0, "operation_id": "", "drop_id": 0, "loot_all": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1579,6 +1922,8 @@ static func decode_c2m_loot_monster(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_map_capacity_place(value: Dictionary) -> PackedByteArray:
@@ -1591,9 +1936,17 @@ static func encode_c2m_map_capacity_place(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_map_capacity_place(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_map_capacity_place_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_map_capacity_place_from(reader: ProtoReader) -> Dictionary:
 	var result := {"player_index": 0, "layout": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1612,6 +1965,8 @@ static func decode_c2m_map_capacity_place(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_map_probe(value: Dictionary) -> PackedByteArray:
@@ -1622,9 +1977,17 @@ static func encode_c2m_map_probe(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_map_probe(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_map_probe_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_map_probe_from(reader: ProtoReader) -> Dictionary:
 	var result := {"sequence": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1638,6 +2001,8 @@ static func decode_c2m_map_probe(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_move(value: Dictionary) -> PackedByteArray:
@@ -1652,9 +2017,17 @@ static func encode_c2m_move(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_move(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_move_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_move_from(reader: ProtoReader) -> Dictionary:
 	var result := {"input_x": 0, "input_z": 0, "sequence": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1673,6 +2046,8 @@ static func decode_c2m_move(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_navigate_input(value: Dictionary) -> PackedByteArray:
@@ -1697,9 +2072,17 @@ static func encode_c2m_navigate_input(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_navigate_input(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_navigate_input_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_navigate_input_from(reader: ProtoReader) -> Dictionary:
 	var result := {"forward": 0, "strafe": 0, "yaw": 0.0, "sequence": 0, "has_position_snapshot": false, "position_x": 0.0, "position_y": 0.0, "position_z": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1748,6 +2131,8 @@ static func decode_c2m_navigate_input(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_navigate_to(value: Dictionary) -> PackedByteArray:
@@ -1764,9 +2149,17 @@ static func encode_c2m_navigate_to(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_navigate_to(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_navigate_to_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_navigate_to_from(reader: ProtoReader) -> Dictionary:
 	var result := {"target_x": 0.0, "target_y": 0.0, "target_z": 0.0, "sequence": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 5:
@@ -1795,6 +2188,8 @@ static func decode_c2m_navigate_to(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_open_npc_shop(value: Dictionary) -> PackedByteArray:
@@ -1805,9 +2200,17 @@ static func encode_c2m_open_npc_shop(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_open_npc_shop(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_open_npc_shop_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_open_npc_shop_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1821,6 +2224,8 @@ static func decode_c2m_open_npc_shop(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_release_dead_player(value: Dictionary) -> PackedByteArray:
@@ -1839,9 +2244,17 @@ static func encode_c2m_release_dead_player(value: Dictionary) -> PackedByteArray
 
 static func decode_c2m_release_dead_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_release_dead_player_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_release_dead_player_from(reader: ProtoReader) -> Dictionary:
 	var result := {"has_recovery_position": false, "recovery_x": 0.0, "recovery_y": 0.0, "recovery_z": 0.0, "recovery_yaw": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1875,6 +2288,8 @@ static func decode_c2m_release_dead_player(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_repair_items(value: Dictionary) -> PackedByteArray:
@@ -1889,9 +2304,17 @@ static func encode_c2m_repair_items(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_repair_items(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_repair_items_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_repair_items_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0, "item_id": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1915,6 +2338,8 @@ static func decode_c2m_repair_items(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_request_player_trade(value: Dictionary) -> PackedByteArray:
@@ -1925,9 +2350,17 @@ static func encode_c2m_request_player_trade(value: Dictionary) -> PackedByteArra
 
 static func decode_c2m_request_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_request_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_request_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"target_unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -1941,6 +2374,8 @@ static func decode_c2m_request_player_trade(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_respond_player_trade(value: Dictionary) -> PackedByteArray:
@@ -1953,9 +2388,17 @@ static func encode_c2m_respond_player_trade(value: Dictionary) -> PackedByteArra
 
 static func decode_c2m_respond_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_respond_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_respond_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": "", "accept": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -1974,6 +2417,8 @@ static func decode_c2m_respond_player_trade(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_revive_player(_value: Dictionary) -> PackedByteArray:
@@ -1982,9 +2427,17 @@ static func encode_c2m_revive_player(_value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_revive_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_revive_player_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_revive_player_from(reader: ProtoReader) -> Dictionary:
 	var result := {}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			90:
 				if tag.wire == 0:
@@ -1993,6 +2446,8 @@ static func decode_c2m_revive_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_sell_item(value: Dictionary) -> PackedByteArray:
@@ -2009,9 +2464,17 @@ static func encode_c2m_sell_item(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_sell_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_sell_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_sell_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0, "item_id": 0, "count": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2040,6 +2503,8 @@ static func decode_c2m_sell_item(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_state_sync_bench(value: Dictionary) -> PackedByteArray:
@@ -2052,9 +2517,17 @@ static func encode_c2m_state_sync_bench(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_state_sync_bench(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_state_sync_bench_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_state_sync_bench_from(reader: ProtoReader) -> Dictionary:
 	var result := {"mode": 0, "sequence": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2073,6 +2546,8 @@ static func decode_c2m_state_sync_bench(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_toggle_auto_attack(value: Dictionary) -> PackedByteArray:
@@ -2085,9 +2560,17 @@ static func encode_c2m_toggle_auto_attack(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_toggle_auto_attack(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_toggle_auto_attack_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_toggle_auto_attack_from(reader: ProtoReader) -> Dictionary:
 	var result := {"enabled": false, "target_unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2106,6 +2589,8 @@ static func decode_c2m_toggle_auto_attack(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_toggle_demo_door(value: Dictionary) -> PackedByteArray:
@@ -2116,9 +2601,17 @@ static func encode_c2m_toggle_demo_door(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_toggle_demo_door(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_toggle_demo_door_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_toggle_demo_door_from(reader: ProtoReader) -> Dictionary:
 	var result := {"closed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2132,6 +2625,8 @@ static func decode_c2m_toggle_demo_door(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_trigger_monster_signal(value: Dictionary) -> PackedByteArray:
@@ -2144,9 +2639,17 @@ static func encode_c2m_trigger_monster_signal(value: Dictionary) -> PackedByteAr
 
 static func decode_c2m_trigger_monster_signal(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_trigger_monster_signal_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_trigger_monster_signal_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_unit_id": 0, "signal_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2165,6 +2668,8 @@ static func decode_c2m_trigger_monster_signal(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_trigger_npc_interaction(value: Dictionary) -> PackedByteArray:
@@ -2179,9 +2684,17 @@ static func encode_c2m_trigger_npc_interaction(value: Dictionary) -> PackedByteA
 
 static func decode_c2m_trigger_npc_interaction(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_trigger_npc_interaction_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_trigger_npc_interaction_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0, "trigger": 0, "trigger_value": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2205,6 +2718,8 @@ static func decode_c2m_trigger_npc_interaction(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_update_player_trade_offer(value: Dictionary) -> PackedByteArray:
@@ -2219,9 +2734,17 @@ static func encode_c2m_update_player_trade_offer(value: Dictionary) -> PackedByt
 
 static func decode_c2m_update_player_trade_offer(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_update_player_trade_offer_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_update_player_trade_offer_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": "", "gold": 0, "items": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2235,7 +2758,15 @@ static func decode_c2m_update_player_trade_offer(payload: PackedByteArray) -> Di
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["items"].append(decode_player_trade_item_offer(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_item_offer_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeItemOffer")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -2245,6 +2776,8 @@ static func decode_c2m_update_player_trade_offer(payload: PackedByteArray) -> Di
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_use_interactable(value: Dictionary) -> PackedByteArray:
@@ -2257,9 +2790,17 @@ static func encode_c2m_use_interactable(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_use_interactable(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_use_interactable_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_use_interactable_from(reader: ProtoReader) -> Dictionary:
 	var result := {"interactable_unit_id": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2278,6 +2819,8 @@ static func decode_c2m_use_interactable(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2m_use_item(value: Dictionary) -> PackedByteArray:
@@ -2290,9 +2833,17 @@ static func encode_c2m_use_item(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2m_use_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2m_use_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2m_use_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_id": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2311,6 +2862,8 @@ static func decode_c2m_use_item(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2s_create_character(value: Dictionary) -> PackedByteArray:
@@ -2327,9 +2880,17 @@ static func encode_c2s_create_character(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2s_create_character(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2s_create_character_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2s_create_character_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "name": "", "player_config_id": 0, "extensions": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2348,7 +2909,15 @@ static func decode_c2s_create_character(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["extensions"].append(decode_character_extension(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_character_extension_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CharacterExtension")
+						return {}
+					result["extensions"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -2358,6 +2927,8 @@ static func decode_c2s_create_character(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2s_get_login_service_addr(value: Dictionary) -> PackedByteArray:
@@ -2368,9 +2939,17 @@ static func encode_c2s_get_login_service_addr(value: Dictionary) -> PackedByteAr
 
 static func decode_c2s_get_login_service_addr(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2s_get_login_service_addr_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2s_get_login_service_addr_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2384,6 +2963,8 @@ static func decode_c2s_get_login_service_addr(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2s_login(value: Dictionary) -> PackedByteArray:
@@ -2398,9 +2979,17 @@ static func encode_c2s_login(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2s_login(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2s_login_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2s_login_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "character_id": 0, "password": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2424,6 +3013,8 @@ static func decode_c2s_login(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2s_mailbox_parity(value: Dictionary) -> PackedByteArray:
@@ -2436,9 +3027,17 @@ static func encode_c2s_mailbox_parity(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2s_mailbox_parity(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2s_mailbox_parity_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2s_mailbox_parity_from(reader: ProtoReader) -> Dictionary:
 	var result := {"call_count": 0, "delay_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2457,6 +3056,8 @@ static func decode_c2s_mailbox_parity(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2s_register(value: Dictionary) -> PackedByteArray:
@@ -2473,9 +3074,17 @@ static func encode_c2s_register(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2s_register(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2s_register_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2s_register_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "password": "", "player_config_id": 0, "skip_initial_character": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2504,6 +3113,8 @@ static func decode_c2s_register(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_c2s_runtime_ping(value: Dictionary) -> PackedByteArray:
@@ -2518,9 +3129,17 @@ static func encode_c2s_runtime_ping(value: Dictionary) -> PackedByteArray:
 
 static func decode_c2s_runtime_ping(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_c2s_runtime_ping_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_c2s_runtime_ping_from(reader: ProtoReader) -> Dictionary:
 	var result := {"seq": 0, "payload": PackedByteArray(), "delay_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2544,6 +3163,8 @@ static func decode_c2s_runtime_ping(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_cell_movement_state(value: Dictionary) -> PackedByteArray:
@@ -2576,9 +3197,17 @@ static func encode_cell_movement_state(value: Dictionary) -> PackedByteArray:
 
 static func decode_cell_movement_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_cell_movement_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_cell_movement_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "acknowledged_sequence": 0, "from_cell_x": 0, "from_cell_z": 0, "to_cell_x": 0, "to_cell_z": 0, "move_start_tick": 0, "move_end_tick": 0, "moving": false, "facing": 0, "y": 0.0, "yaw": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2642,6 +3271,8 @@ static func decode_cell_movement_state(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_character_extension(value: Dictionary) -> PackedByteArray:
@@ -2656,9 +3287,17 @@ static func encode_character_extension(value: Dictionary) -> PackedByteArray:
 
 static func decode_character_extension(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_character_extension_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_character_extension_from(reader: ProtoReader) -> Dictionary:
 	var result := {"id": "", "version": 0, "payload": PackedByteArray()}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2677,6 +3316,8 @@ static func decode_character_extension(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_character_summary(value: Dictionary) -> PackedByteArray:
@@ -2695,9 +3336,17 @@ static func encode_character_summary(value: Dictionary) -> PackedByteArray:
 
 static func decode_character_summary(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_character_summary_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_character_summary_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_id": 0, "name": "", "player_config_id": 0, "level": 0, "extensions": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2721,11 +3370,21 @@ static func decode_character_summary(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["extensions"].append(decode_character_extension(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_character_extension_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CharacterExtension")
+						return {}
+					result["extensions"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_client_broadcast_batch_item(value: Dictionary) -> PackedByteArray:
@@ -2738,9 +3397,17 @@ static func encode_client_broadcast_batch_item(value: Dictionary) -> PackedByteA
 
 static func decode_client_broadcast_batch_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_client_broadcast_batch_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_client_broadcast_batch_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"target_unit_ids": [], "frame": PackedByteArray()}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2754,6 +3421,8 @@ static func decode_client_broadcast_batch_item(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_dynamic_map_assignment_snapshot(value: Dictionary) -> PackedByteArray:
@@ -2777,9 +3446,17 @@ static func encode_dynamic_map_assignment_snapshot(value: Dictionary) -> PackedB
 
 static func decode_dynamic_map_assignment_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_dynamic_map_assignment_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_dynamic_map_assignment_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"request_id": "", "map_config_id": 0, "map_instance_id": 0, "channel_id": 0, "max_players": 0, "private_roster": null, "soft_max_players": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -2808,7 +3485,15 @@ static func decode_dynamic_map_assignment_snapshot(payload: PackedByteArray) -> 
 					reader.skip(tag.wire)
 			6:
 				if tag.wire == 2:
-					result["private_roster"] = decode_private_map_roster(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_private_map_roster_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PrivateMapRoster")
+						return {}
+					result["private_roster"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			7:
@@ -2818,6 +3503,8 @@ static func decode_dynamic_map_assignment_snapshot(payload: PackedByteArray) -> 
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_aoi_delta(value: Dictionary) -> PackedByteArray:
@@ -2832,9 +3519,17 @@ static func encode_g2c_aoi_delta(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_aoi_delta(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_aoi_delta_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_aoi_delta_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_tick": 0, "enters": [], "leaves": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2843,7 +3538,15 @@ static func decode_g2c_aoi_delta(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["enters"].append(decode_map_entity_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["enters"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -2853,6 +3556,8 @@ static func decode_g2c_aoi_delta(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_auto_attack_state(value: Dictionary) -> PackedByteArray:
@@ -2871,9 +3576,17 @@ static func encode_g2c_auto_attack_state(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_auto_attack_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_auto_attack_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_auto_attack_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"enabled": false, "target_unit_id": 0, "phase": 0, "swing_start_at_ms": 0, "swing_interval_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2902,6 +3615,8 @@ static func decode_g2c_auto_attack_state(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_buff_added(value: Dictionary) -> PackedByteArray:
@@ -2913,17 +3628,35 @@ static func encode_g2c_buff_added(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_buff_added(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_buff_added_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_buff_added_from(reader: ProtoReader) -> Dictionary:
 	var result := {"buff": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["buff"] = decode_buff_public_view(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_buff_public_view_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested BuffPublicView")
+						return {}
+					result["buff"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_buff_detail(value: Dictionary) -> PackedByteArray:
@@ -2936,9 +3669,17 @@ static func encode_g2c_buff_detail(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_buff_detail(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_buff_detail_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_buff_detail_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_tick": 0, "buffs": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2947,11 +3688,21 @@ static func decode_g2c_buff_detail(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["buffs"].append(decode_buff_detail_view(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_buff_detail_view_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested BuffDetailView")
+						return {}
+					result["buffs"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_buff_removed(value: Dictionary) -> PackedByteArray:
@@ -2966,9 +3717,17 @@ static func encode_g2c_buff_removed(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_buff_removed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_buff_removed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_buff_removed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "buff_instance_id": 0, "revision": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -2987,6 +3746,8 @@ static func decode_g2c_buff_removed(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_combat_result(value: Dictionary) -> PackedByteArray:
@@ -3021,9 +3782,17 @@ static func encode_g2c_combat_result(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_combat_result(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_combat_result_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_combat_result_from(reader: ProtoReader) -> Dictionary:
 	var result := {"result_type": 0, "source_unit_id": 0, "target_unit_id": 0, "requested_amount": 0, "effective_amount": 0, "absorbed_amount": 0, "current_hp": 0, "damage_school": 0, "ability_id": 0, "killed": false, "server_tick": 0, "prevented_reason": 0, "critical": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3092,6 +3861,8 @@ static func decode_g2c_combat_result(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_demo_door_state(value: Dictionary) -> PackedByteArray:
@@ -3102,9 +3873,17 @@ static func encode_g2c_demo_door_state(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_demo_door_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_demo_door_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_demo_door_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"closed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3113,6 +3892,8 @@ static func decode_g2c_demo_door_state(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_enter_map(value: Dictionary) -> PackedByteArray:
@@ -3175,9 +3956,17 @@ static func encode_g2c_enter_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_enter_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_enter_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_service": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_instance_id": 0, "spatial_mode": 0, "navigation_version": "", "navigation_hash": "", "quests": [], "completed_quest_config_ids": [], "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "world_id": 0, "zone_origin_x": 0.0, "zone_origin_y": 0.0, "zone_origin_z": 0.0, "channel_id": 0, "server_tick": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -3211,7 +4000,15 @@ static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			7:
 				if tag.wire == 2:
-					result["entities"].append(decode_map_entity_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["entities"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			8:
@@ -3221,7 +4018,15 @@ static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			9:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			10:
@@ -3251,7 +4056,15 @@ static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			15:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			16:
@@ -3276,12 +4089,28 @@ static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			20:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			21:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			22:
@@ -3331,6 +4160,8 @@ static func decode_g2c_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_enter_public_map(value: Dictionary) -> PackedByteArray:
@@ -3344,13 +4175,29 @@ static func encode_g2c_enter_public_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_enter_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_enter_public_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_enter_public_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"enter_map": null, "channel_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["enter_map"] = decode_g2c_enter_map(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_g2c_enter_map_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested G2C_EnterMap")
+						return {}
+					result["enter_map"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -3375,6 +4222,8 @@ static func decode_g2c_enter_public_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_enter_starter_dungeon(value: Dictionary) -> PackedByteArray:
@@ -3388,13 +4237,29 @@ static func encode_g2c_enter_starter_dungeon(value: Dictionary) -> PackedByteArr
 
 static func decode_g2c_enter_starter_dungeon(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_enter_starter_dungeon_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_enter_starter_dungeon_from(reader: ProtoReader) -> Dictionary:
 	var result := {"enter_map": null, "cooldown_end_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["enter_map"] = decode_g2c_enter_map(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_g2c_enter_map_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested G2C_EnterMap")
+						return {}
+					result["enter_map"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -3419,6 +4284,8 @@ static func decode_g2c_enter_starter_dungeon(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_entity_enter(value: Dictionary) -> PackedByteArray:
@@ -3430,17 +4297,35 @@ static func encode_g2c_entity_enter(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_entity_enter(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_entity_enter_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_entity_enter_from(reader: ProtoReader) -> Dictionary:
 	var result := {"entity": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["entity"] = decode_map_entity_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["entity"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_entity_leave(value: Dictionary) -> PackedByteArray:
@@ -3451,9 +4336,17 @@ static func encode_g2c_entity_leave(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_entity_leave(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_entity_leave_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_entity_leave_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3462,6 +4355,8 @@ static func decode_g2c_entity_leave(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_entity_move(value: Dictionary) -> PackedByteArray:
@@ -3474,9 +4369,17 @@ static func encode_g2c_entity_move(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_entity_move(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_entity_move_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_entity_move_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_tick": 0, "movements": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3485,11 +4388,21 @@ static func decode_g2c_entity_move(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["movements"].append(decode_cell_movement_state(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_cell_movement_state_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CellMovementState")
+						return {}
+					result["movements"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_entity_navigate(value: Dictionary) -> PackedByteArray:
@@ -3502,9 +4415,17 @@ static func encode_g2c_entity_navigate(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_entity_navigate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_entity_navigate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_entity_navigate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_tick": 0, "movements": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3513,11 +4434,21 @@ static func decode_g2c_entity_navigate(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["movements"].append(decode_navigation_movement_state(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_navigation_movement_state_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested NavigationMovementState")
+						return {}
+					result["movements"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_entity_numeric(value: Dictionary) -> PackedByteArray:
@@ -3530,9 +4461,17 @@ static func encode_g2c_entity_numeric(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_entity_numeric(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_entity_numeric_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_entity_numeric_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_tick": 0, "numerics": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3541,11 +4480,21 @@ static func decode_g2c_entity_numeric(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_entity_state(value: Dictionary) -> PackedByteArray:
@@ -3558,9 +4507,17 @@ static func encode_g2c_entity_state(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_entity_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_entity_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_entity_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_tick": 0, "states": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3569,11 +4526,21 @@ static func decode_g2c_entity_state(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["states"].append(decode_unit_state_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_state_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitStateDelta")
+						return {}
+					result["states"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_item_changed(value: Dictionary) -> PackedByteArray:
@@ -3585,17 +4552,35 @@ static func encode_g2c_item_changed(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_item_changed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_item_changed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_item_changed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["item"] = decode_item_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["item"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_list_public_maps(value: Dictionary) -> PackedByteArray:
@@ -3606,13 +4591,29 @@ static func encode_g2c_list_public_maps(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_list_public_maps(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_list_public_maps_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_list_public_maps_from(reader: ProtoReader) -> Dictionary:
 	var result := {"channels": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["channels"].append(decode_public_map_line(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_public_map_line_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PublicMapLine")
+						return {}
+					result["channels"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -3632,6 +4633,8 @@ static func decode_g2c_list_public_maps(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_login_gate(value: Dictionary) -> PackedByteArray:
@@ -3644,9 +4647,17 @@ static func encode_g2c_login_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_login_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_login_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_login_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -3675,6 +4686,8 @@ static func decode_g2c_login_gate(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_logout_character(value: Dictionary) -> PackedByteArray:
@@ -3687,9 +4700,17 @@ static func encode_g2c_logout_character(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_logout_character(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_logout_character_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_logout_character_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_id": 0, "released": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3718,6 +4739,8 @@ static func decode_g2c_logout_character(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_map_capacity_enter(value: Dictionary) -> PackedByteArray:
@@ -3734,9 +4757,17 @@ static func encode_g2c_map_capacity_enter(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_map_capacity_enter(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_map_capacity_enter_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_map_capacity_enter_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "cell_x": 0, "cell_z": 0, "starter_item_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3775,6 +4806,8 @@ static func decode_g2c_map_capacity_enter(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_map_ready(value: Dictionary) -> PackedByteArray:
@@ -3795,9 +4828,17 @@ static func encode_g2c_map_ready(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_map_ready(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_map_ready_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_map_ready_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "y": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -3831,6 +4872,8 @@ static func decode_g2c_map_ready(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_map_snapshot_ready(value: Dictionary) -> PackedByteArray:
@@ -3841,9 +4884,17 @@ static func encode_g2c_map_snapshot_ready(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_map_snapshot_ready(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_map_snapshot_ready_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_map_snapshot_ready_from(reader: ProtoReader) -> Dictionary:
 	var result := {"demo_door_closed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3867,6 +4918,8 @@ static func decode_g2c_map_snapshot_ready(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_ping(value: Dictionary) -> PackedByteArray:
@@ -3877,9 +4930,17 @@ static func encode_g2c_ping(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_ping(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_ping_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_ping_from(reader: ProtoReader) -> Dictionary:
 	var result := {"server_time": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -3903,6 +4964,8 @@ static func decode_g2c_ping(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_player_trade_changed(value: Dictionary) -> PackedByteArray:
@@ -3914,17 +4977,35 @@ static func encode_g2c_player_trade_changed(value: Dictionary) -> PackedByteArra
 
 static func decode_g2c_player_trade_changed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_player_trade_changed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_player_trade_changed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["trade"] = decode_player_trade_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeSnapshot")
+						return {}
+					result["trade"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_player_trade_closed(value: Dictionary) -> PackedByteArray:
@@ -3944,9 +5025,17 @@ static func encode_g2c_player_trade_closed(value: Dictionary) -> PackedByteArray
 
 static func decode_g2c_player_trade_closed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_player_trade_closed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_player_trade_closed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": "", "committed": false, "reason": 0, "gold": 0, "inventory": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -3970,11 +5059,21 @@ static func decode_g2c_player_trade_closed(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["inventory"] = decode_inventory_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_inventory_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested InventorySnapshot")
+						return {}
+					result["inventory"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_player_trade_invite(value: Dictionary) -> PackedByteArray:
@@ -3986,17 +5085,35 @@ static func encode_g2c_player_trade_invite(value: Dictionary) -> PackedByteArray
 
 static func decode_g2c_player_trade_invite(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_player_trade_invite_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_player_trade_invite_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["trade"] = decode_player_trade_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeSnapshot")
+						return {}
+					result["trade"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_progression_changed(value: Dictionary) -> PackedByteArray:
@@ -4013,9 +5130,17 @@ static func encode_g2c_progression_changed(value: Dictionary) -> PackedByteArray
 
 static func decode_g2c_progression_changed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_progression_changed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_progression_changed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"level": 0, "experience": 0, "gained_experience": 0, "leveled_up": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4039,6 +5164,8 @@ static func decode_g2c_progression_changed(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_quest_progress(value: Dictionary) -> PackedByteArray:
@@ -4049,17 +5176,35 @@ static func encode_g2c_quest_progress(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_quest_progress(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_quest_progress_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_quest_progress_from(reader: ProtoReader) -> Dictionary:
 	var result := {"quests": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_seamless_zone_handoff(value: Dictionary) -> PackedByteArray:
@@ -4118,9 +5263,17 @@ static func encode_g2c_seamless_zone_handoff(value: Dictionary) -> PackedByteArr
 
 static func decode_g2c_seamless_zone_handoff(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_seamless_zone_handoff_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_seamless_zone_handoff_from(reader: ProtoReader) -> Dictionary:
 	var result := {"handoff_epoch": 0, "world_id": 0, "map_service": "", "map_id": 0, "map_instance_id": 0, "channel_id": 0, "unit_id": 0, "zone_origin_x": 0.0, "zone_origin_y": 0.0, "zone_origin_z": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "delta_cell_x": 0, "delta_cell_z": 0, "server_tick": 0, "movement_sequence": 0, "fixed_update_ms": 0, "spatial_mode": 0, "navigation_version": "", "navigation_hash": "", "width_cells": 0, "depth_cells": 0, "cell_size_meters": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4249,6 +5402,8 @@ static func decode_g2c_seamless_zone_handoff(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_session_replaced(value: Dictionary) -> PackedByteArray:
@@ -4261,9 +5416,17 @@ static func encode_g2c_session_replaced(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_session_replaced(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_session_replaced_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_session_replaced_from(reader: ProtoReader) -> Dictionary:
 	var result := {"reason_code": 0, "reason": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4277,6 +5440,8 @@ static func decode_g2c_session_replaced(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_skill_cast_state(value: Dictionary) -> PackedByteArray:
@@ -4313,9 +5478,17 @@ static func encode_g2c_skill_cast_state(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_skill_cast_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_skill_cast_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_skill_cast_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"phase": 0, "cast_id": 0, "skill_id": 0, "target_unit_id": 0, "started_at_ms": 0, "finish_at_ms": 0, "global_cooldown_end_at_ms": 0, "skill_cooldown_end_at_ms": 0, "interrupt_reason": "", "channel_tick_index": 0, "channel_tick_count": 0, "queued_skill_id": 0, "queued_target_unit_id": 0, "queue_deadline_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4389,6 +5562,8 @@ static func decode_g2c_skill_cast_state(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_skill_impact(value: Dictionary) -> PackedByteArray:
@@ -4411,9 +5586,17 @@ static func encode_g2c_skill_impact(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_skill_impact(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_skill_impact_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_skill_impact_from(reader: ProtoReader) -> Dictionary:
 	var result := {"cast_id": 0, "skill_id": 0, "source_unit_id": 0, "target_unit_id": 0, "damage": 0, "damage_school": 0, "killed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4452,6 +5635,8 @@ static func decode_g2c_skill_impact(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_skill_projectile(value: Dictionary) -> PackedByteArray:
@@ -4472,9 +5657,17 @@ static func encode_g2c_skill_projectile(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_skill_projectile(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_skill_projectile_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_skill_projectile_from(reader: ProtoReader) -> Dictionary:
 	var result := {"cast_id": 0, "skill_id": 0, "source_unit_id": 0, "target_unit_id": 0, "launched_at_ms": 0, "impact_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4508,6 +5701,8 @@ static func decode_g2c_skill_projectile(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_sync_party_shard(value: Dictionary) -> PackedByteArray:
@@ -4522,9 +5717,17 @@ static func encode_g2c_sync_party_shard(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_sync_party_shard(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_sync_party_shard_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_sync_party_shard_from(reader: ProtoReader) -> Dictionary:
 	var result := {"switched": false, "map_instance_id": 0, "channel_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4558,6 +5761,8 @@ static func decode_g2c_sync_party_shard(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2c_unit_presentation(value: Dictionary) -> PackedByteArray:
@@ -4576,9 +5781,17 @@ static func encode_g2c_unit_presentation(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2c_unit_presentation(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2c_unit_presentation_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2c_unit_presentation_from(reader: ProtoReader) -> Dictionary:
 	var result := {"presentation_type": 0, "source_unit_id": 0, "target_unit_id": 0, "presentation_id": 0, "text": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -4607,6 +5820,8 @@ static func decode_g2c_unit_presentation(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_claim_starter_dungeon_entry(value: Dictionary) -> PackedByteArray:
@@ -4617,9 +5832,17 @@ static func encode_g2m_claim_starter_dungeon_entry(value: Dictionary) -> PackedB
 
 static func decode_g2m_claim_starter_dungeon_entry(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_claim_starter_dungeon_entry_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_claim_starter_dungeon_entry_from(reader: ProtoReader) -> Dictionary:
 	var result := {"operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -4633,6 +5856,8 @@ static func decode_g2m_claim_starter_dungeon_entry(payload: PackedByteArray) -> 
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_enter_map(value: Dictionary) -> PackedByteArray:
@@ -4669,9 +5894,17 @@ static func encode_g2m_enter_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2m_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_enter_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_enter_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "token": "", "gate_name": "", "map_instance_id": 0, "has_initial_spawn_override": false, "initial_spawn_x": 0.0, "initial_spawn_y": 0.0, "initial_spawn_z": 0.0, "initial_spawn_yaw": 0.0, "entry_sync_mode": 0, "character_id": 0, "gate_epoch": 0, "player_config_id": 0, "display_name": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -4750,6 +5983,8 @@ static func decode_g2m_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_initial_snapshot(value: Dictionary) -> PackedByteArray:
@@ -4768,9 +6003,17 @@ static func encode_g2m_initial_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2m_initial_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_initial_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_initial_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "unit_id": 0, "character_id": 0, "expected_map_instance_id": 0, "seamless": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -4804,6 +6047,8 @@ static func decode_g2m_initial_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_player_offline(value: Dictionary) -> PackedByteArray:
@@ -4826,9 +6071,17 @@ static func encode_g2m_player_offline(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2m_player_offline(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_player_offline_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_player_offline_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_id": 0, "unit_id": 0, "gate_name": "", "reason": "", "character_id": 0, "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -4872,6 +6125,8 @@ static func decode_g2m_player_offline(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_query_player_offline(value: Dictionary) -> PackedByteArray:
@@ -4896,9 +6151,17 @@ static func encode_g2m_query_player_offline(value: Dictionary) -> PackedByteArra
 
 static func decode_g2m_query_player_offline(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_query_player_offline_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_query_player_offline_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "character_id": 0, "unit_id": 0, "actor_instance_id": 0, "map_id": 0, "map_instance_id": 0, "gate_name": "", "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -4947,6 +6210,8 @@ static func decode_g2m_query_player_offline(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_rebind_player_gate(value: Dictionary) -> PackedByteArray:
@@ -4971,9 +6236,17 @@ static func encode_g2m_rebind_player_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2m_rebind_player_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_rebind_player_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_rebind_player_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "character_id": 0, "unit_id": 0, "expected_gate_name": "", "next_gate_name": "", "expected_gate_epoch": 0, "expected_location_revision": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -5022,6 +6295,8 @@ static func decode_g2m_rebind_player_gate(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_second_enter_map(value: Dictionary) -> PackedByteArray:
@@ -5042,9 +6317,17 @@ static func encode_g2m_second_enter_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2m_second_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_second_enter_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_second_enter_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_id": 0, "unit_id": 0, "gate_name": "", "character_id": 0, "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -5083,6 +6366,8 @@ static func decode_g2m_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2m_transfer_player(value: Dictionary) -> PackedByteArray:
@@ -5109,9 +6394,17 @@ static func encode_g2m_transfer_player(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2m_transfer_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2m_transfer_player_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2m_transfer_player_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "gate_name": "", "expected_location_revision": 0, "target_map_instance_id": 0, "character_id": 0, "seamless": false, "target_zone_map_id": 0, "reservation_id": "", "in_place_shard_switch": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -5165,6 +6458,8 @@ static func decode_g2m_transfer_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_g2s_probe_gate(value: Dictionary) -> PackedByteArray:
@@ -5175,9 +6470,17 @@ static func encode_g2s_probe_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_g2s_probe_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_g2s_probe_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_g2s_probe_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"gate_name": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -5201,6 +6504,8 @@ static func decode_g2s_probe_gate(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_integer64_fixture(value: Dictionary) -> PackedByteArray:
@@ -5217,9 +6522,17 @@ static func encode_integer64_fixture(value: Dictionary) -> PackedByteArray:
 
 static func decode_integer64_fixture(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_integer64_fixture_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_integer64_fixture_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unsigned_value": 0, "signed_value": 0, "unsigned_values": [], "signed_values": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5243,6 +6556,8 @@ static func decode_integer64_fixture(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_inventory_snapshot(value: Dictionary) -> PackedByteArray:
@@ -5253,17 +6568,35 @@ static func encode_inventory_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_inventory_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_inventory_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_inventory_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"items": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_item_cooldown_snapshot(value: Dictionary) -> PackedByteArray:
@@ -5276,9 +6609,17 @@ static func encode_item_cooldown_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_item_cooldown_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_item_cooldown_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_item_cooldown_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_config_id": 0, "cooldown_end_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5292,6 +6633,8 @@ static func decode_item_cooldown_snapshot(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_item_snapshot(value: Dictionary) -> PackedByteArray:
@@ -5318,9 +6661,17 @@ static func encode_item_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_item_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_item_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_item_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_id": 0, "config_id": 0, "count": 0, "quality": 0, "level": 0, "version": 0, "durability": 0, "max_durability": 0, "placement_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5369,6 +6720,8 @@ static func decode_item_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_kick_player_target(value: Dictionary) -> PackedByteArray:
@@ -5379,9 +6732,17 @@ static func encode_kick_player_target(value: Dictionary) -> PackedByteArray:
 
 static func decode_kick_player_target(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_kick_player_target_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_kick_player_target_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5390,6 +6751,8 @@ static func decode_kick_player_target(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_allocate_player_unit_id(value: Dictionary) -> PackedByteArray:
@@ -5402,9 +6765,17 @@ static func encode_l2s_allocate_player_unit_id(value: Dictionary) -> PackedByteA
 
 static func decode_l2s_allocate_player_unit_id(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_allocate_player_unit_id_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_allocate_player_unit_id_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5433,6 +6804,8 @@ static func decode_l2s_allocate_player_unit_id(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_commit_player_location(value: Dictionary) -> PackedByteArray:
@@ -5444,13 +6817,29 @@ static func encode_l2s_commit_player_location(value: Dictionary) -> PackedByteAr
 
 static func decode_l2s_commit_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_commit_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_commit_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"location": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["location"] = decode_player_location_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["location"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5470,6 +6859,8 @@ static func decode_l2s_commit_player_location(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_lock_player_location(value: Dictionary) -> PackedByteArray:
@@ -5481,13 +6872,29 @@ static func encode_l2s_lock_player_location(value: Dictionary) -> PackedByteArra
 
 static func decode_l2s_lock_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_lock_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_lock_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"location": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["location"] = decode_player_location_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["location"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5507,6 +6914,8 @@ static func decode_l2s_lock_player_location(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_rebind_player_gate(value: Dictionary) -> PackedByteArray:
@@ -5518,13 +6927,29 @@ static func encode_l2s_rebind_player_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_l2s_rebind_player_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_rebind_player_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_rebind_player_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"location": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["location"] = decode_player_location_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["location"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5544,6 +6969,8 @@ static func decode_l2s_rebind_player_gate(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_recover_player_locations(value: Dictionary) -> PackedByteArray:
@@ -5560,9 +6987,17 @@ static func encode_l2s_recover_player_locations(value: Dictionary) -> PackedByte
 
 static func decode_l2s_recover_player_locations(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_recover_player_locations_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_recover_player_locations_from(reader: ProtoReader) -> Dictionary:
 	var result := {"recovered": 0, "unchanged": 0, "removed_stale": 0, "owner_replaced": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5601,6 +7036,8 @@ static func decode_l2s_recover_player_locations(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_register_map_instance(value: Dictionary) -> PackedByteArray:
@@ -5614,13 +7051,29 @@ static func encode_l2s_register_map_instance(value: Dictionary) -> PackedByteArr
 
 static func decode_l2s_register_map_instance(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_register_map_instance_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_register_map_instance_from(reader: ProtoReader) -> Dictionary:
 	var result := {"instance": null, "created": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -5645,6 +7098,8 @@ static func decode_l2s_register_map_instance(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_register_player_location(value: Dictionary) -> PackedByteArray:
@@ -5658,13 +7113,29 @@ static func encode_l2s_register_player_location(value: Dictionary) -> PackedByte
 
 static func decode_l2s_register_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_register_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_register_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"location": null, "created": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["location"] = decode_player_location_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["location"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -5689,6 +7160,8 @@ static func decode_l2s_register_player_location(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_remove_map_instance(value: Dictionary) -> PackedByteArray:
@@ -5699,9 +7172,17 @@ static func encode_l2s_remove_map_instance(value: Dictionary) -> PackedByteArray
 
 static func decode_l2s_remove_map_instance(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_remove_map_instance_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_remove_map_instance_from(reader: ProtoReader) -> Dictionary:
 	var result := {"removed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5725,6 +7206,8 @@ static func decode_l2s_remove_map_instance(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_remove_player_location(value: Dictionary) -> PackedByteArray:
@@ -5735,9 +7218,17 @@ static func encode_l2s_remove_player_location(value: Dictionary) -> PackedByteAr
 
 static func decode_l2s_remove_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_remove_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_remove_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"removed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5761,6 +7252,8 @@ static func decode_l2s_remove_player_location(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_resolve_map_instance(value: Dictionary) -> PackedByteArray:
@@ -5774,9 +7267,17 @@ static func encode_l2s_resolve_map_instance(value: Dictionary) -> PackedByteArra
 
 static func decode_l2s_resolve_map_instance(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_resolve_map_instance_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_resolve_map_instance_from(reader: ProtoReader) -> Dictionary:
 	var result := {"found": false, "instance": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5785,7 +7286,15 @@ static func decode_l2s_resolve_map_instance(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5805,6 +7314,8 @@ static func decode_l2s_resolve_map_instance(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_resolve_player_location(value: Dictionary) -> PackedByteArray:
@@ -5818,9 +7329,17 @@ static func encode_l2s_resolve_player_location(value: Dictionary) -> PackedByteA
 
 static func decode_l2s_resolve_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_resolve_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_resolve_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"found": false, "location": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5829,7 +7348,15 @@ static func decode_l2s_resolve_player_location(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["location"] = decode_player_location_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["location"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5849,6 +7376,8 @@ static func decode_l2s_resolve_player_location(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_resolve_player_locations(value: Dictionary) -> PackedByteArray:
@@ -5859,13 +7388,29 @@ static func encode_l2s_resolve_player_locations(value: Dictionary) -> PackedByte
 
 static func decode_l2s_resolve_player_locations(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_resolve_player_locations_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_resolve_player_locations_from(reader: ProtoReader) -> Dictionary:
 	var result := {"locations": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["locations"].append(decode_player_location_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["locations"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5885,6 +7430,8 @@ static func decode_l2s_resolve_player_locations(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_l2s_unlock_player_location(value: Dictionary) -> PackedByteArray:
@@ -5896,13 +7443,29 @@ static func encode_l2s_unlock_player_location(value: Dictionary) -> PackedByteAr
 
 static func decode_l2s_unlock_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_l2s_unlock_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_l2s_unlock_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"location": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["location"] = decode_player_location_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationSnapshot")
+						return {}
+					result["location"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -5922,6 +7485,8 @@ static func decode_l2s_unlock_player_location(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_loot_drop_snapshot(value: Dictionary) -> PackedByteArray:
@@ -5938,9 +7503,17 @@ static func encode_loot_drop_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_loot_drop_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_loot_drop_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_loot_drop_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"drop_id": 0, "item_config_id": 0, "count": 0, "gold": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -5964,6 +7537,8 @@ static func decode_loot_drop_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_accept_quest(value: Dictionary) -> PackedByteArray:
@@ -5981,28 +7556,68 @@ static func encode_m2c_accept_quest(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_accept_quest(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_accept_quest_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_accept_quest_from(reader: ProtoReader) -> Dictionary:
 	var result := {"quest": null, "inventory_changes": [], "inventory_items": [], "base_inventory_items": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["quest"] = decode_quest_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quest"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["inventory_changes"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["inventory_changes"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["inventory_items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["inventory_items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["base_inventory_items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["base_inventory_items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6022,6 +7637,8 @@ static func decode_m2c_accept_quest(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_attack_monster(value: Dictionary) -> PackedByteArray:
@@ -6038,9 +7655,17 @@ static func encode_m2c_attack_monster(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_attack_monster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_attack_monster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_attack_monster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_id": 0, "damage": 0, "remaining_hp": 0, "killed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6079,6 +7704,8 @@ static func decode_m2c_attack_monster(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_buy_npc_shop_item(value: Dictionary) -> PackedByteArray:
@@ -6098,9 +7725,17 @@ static func encode_m2c_buy_npc_shop_item(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_buy_npc_shop_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_buy_npc_shop_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_buy_npc_shop_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_config_id": 0, "count": 0, "items": [], "gold": 0, "inventory_recovery": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6114,7 +7749,15 @@ static func decode_m2c_buy_npc_shop_item(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			4:
@@ -6124,7 +7767,15 @@ static func decode_m2c_buy_npc_shop_item(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["inventory_recovery"] = decode_inventory_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_inventory_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested InventorySnapshot")
+						return {}
+					result["inventory_recovery"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6144,6 +7795,8 @@ static func decode_m2c_buy_npc_shop_item(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_cancel_player_trade(value: Dictionary) -> PackedByteArray:
@@ -6154,9 +7807,17 @@ static func encode_m2c_cancel_player_trade(value: Dictionary) -> PackedByteArray
 
 static func decode_m2c_cancel_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_cancel_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_cancel_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -6180,6 +7841,8 @@ static func decode_m2c_cancel_player_trade(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_cancel_skill(value: Dictionary) -> PackedByteArray:
@@ -6190,9 +7853,17 @@ static func encode_m2c_cancel_skill(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_cancel_skill(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_cancel_skill_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_cancel_skill_from(reader: ProtoReader) -> Dictionary:
 	var result := {"cancelled": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6216,6 +7887,8 @@ static func decode_m2c_cancel_skill(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_cast_skill(value: Dictionary) -> PackedByteArray:
@@ -6252,9 +7925,17 @@ static func encode_m2c_cast_skill(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_cast_skill(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_cast_skill_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_cast_skill_from(reader: ProtoReader) -> Dictionary:
 	var result := {"phase": 0, "cast_id": 0, "skill_id": 0, "target_unit_id": 0, "started_at_ms": 0, "finish_at_ms": 0, "global_cooldown_end_at_ms": 0, "skill_cooldown_end_at_ms": 0, "interrupt_reason": "", "channel_tick_index": 0, "channel_tick_count": 0, "queued_skill_id": 0, "queued_target_unit_id": 0, "queue_deadline_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6343,6 +8024,8 @@ static func decode_m2c_cast_skill(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_command_owned_unit(value: Dictionary) -> PackedByteArray:
@@ -6359,9 +8042,17 @@ static func encode_m2c_command_owned_unit(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_command_owned_unit(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_command_owned_unit_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_command_owned_unit_from(reader: ProtoReader) -> Dictionary:
 	var result := {"owned_unit_id": 0, "command": 0, "accepted": false, "ability_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6400,6 +8091,8 @@ static func decode_m2c_command_owned_unit(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_complete_quest(value: Dictionary) -> PackedByteArray:
@@ -6432,9 +8125,17 @@ static func encode_m2c_complete_quest(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_complete_quest(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_complete_quest_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_complete_quest_from(reader: ProtoReader) -> Dictionary:
 	var result := {"quest_config_id": 0, "reward_items": [], "gold": 0, "gained_gold": 0, "level": 0, "experience": 0, "gained_experience": 0, "leveled_up": false, "selected_reward_choice_id": 0, "inventory_items": [], "base_inventory_items": [], "inventory_changes": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6443,7 +8144,15 @@ static func decode_m2c_complete_quest(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["reward_items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["reward_items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -6483,17 +8192,41 @@ static func decode_m2c_complete_quest(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			10:
 				if tag.wire == 2:
-					result["inventory_items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["inventory_items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			11:
 				if tag.wire == 2:
-					result["base_inventory_items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["base_inventory_items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			12:
 				if tag.wire == 2:
-					result["inventory_changes"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["inventory_changes"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6513,6 +8246,8 @@ static func decode_m2c_complete_quest(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_confirm_player_trade(value: Dictionary) -> PackedByteArray:
@@ -6526,13 +8261,29 @@ static func encode_m2c_confirm_player_trade(value: Dictionary) -> PackedByteArra
 
 static func decode_m2c_confirm_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_confirm_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_confirm_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade": null, "committed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["trade"] = decode_player_trade_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeSnapshot")
+						return {}
+					result["trade"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -6557,6 +8308,8 @@ static func decode_m2c_confirm_player_trade(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_find_path(value: Dictionary) -> PackedByteArray:
@@ -6567,13 +8320,29 @@ static func encode_m2c_find_path(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_find_path(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_find_path_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_find_path_from(reader: ProtoReader) -> Dictionary:
 	var result := {"points": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["points"].append(decode_navigation_path_point(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_navigation_path_point_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested NavigationPathPoint")
+						return {}
+					result["points"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6593,6 +8362,8 @@ static func decode_m2c_find_path(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_inspect_loot_monster(value: Dictionary) -> PackedByteArray:
@@ -6605,9 +8376,17 @@ static func encode_m2c_inspect_loot_monster(value: Dictionary) -> PackedByteArra
 
 static func decode_m2c_inspect_loot_monster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_inspect_loot_monster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_inspect_loot_monster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_id": 0, "drops": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6616,7 +8395,15 @@ static func decode_m2c_inspect_loot_monster(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["drops"].append(decode_loot_drop_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_loot_drop_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested LootDropSnapshot")
+						return {}
+					result["drops"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6636,6 +8423,8 @@ static func decode_m2c_inspect_loot_monster(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_invoke_unit_action(value: Dictionary) -> PackedByteArray:
@@ -6646,9 +8435,17 @@ static func encode_m2c_invoke_unit_action(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_invoke_unit_action(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_invoke_unit_action_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_invoke_unit_action_from(reader: ProtoReader) -> Dictionary:
 	var result := {"payload": PackedByteArray()}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -6672,6 +8469,8 @@ static func decode_m2c_invoke_unit_action(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_learn_trainer_skill(value: Dictionary) -> PackedByteArray:
@@ -6690,9 +8489,17 @@ static func encode_m2c_learn_trainer_skill(value: Dictionary) -> PackedByteArray
 
 static func decode_m2c_learn_trainer_skill(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_learn_trainer_skill_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_learn_trainer_skill_from(reader: ProtoReader) -> Dictionary:
 	var result := {"skill_config_id": 0, "learned": false, "gold": 0, "proficiencies": [], "learned_skill_config_ids": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6711,7 +8518,15 @@ static func decode_m2c_learn_trainer_skill(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			5:
@@ -6736,6 +8551,8 @@ static func decode_m2c_learn_trainer_skill(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_loot_monster(value: Dictionary) -> PackedByteArray:
@@ -6756,9 +8573,17 @@ static func encode_m2c_loot_monster(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_loot_monster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_loot_monster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_loot_monster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"monster_id": 0, "items": [], "quests": [], "remaining_drops": [], "gold": 0, "gained_gold": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6767,17 +8592,41 @@ static func decode_m2c_loot_monster(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["remaining_drops"].append(decode_loot_drop_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_loot_drop_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested LootDropSnapshot")
+						return {}
+					result["remaining_drops"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			5:
@@ -6807,6 +8656,8 @@ static func decode_m2c_loot_monster(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_map_capacity_place(value: Dictionary) -> PackedByteArray:
@@ -6821,9 +8672,17 @@ static func encode_m2c_map_capacity_place(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_map_capacity_place(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_map_capacity_place_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_map_capacity_place_from(reader: ProtoReader) -> Dictionary:
 	var result := {"player_index": 0, "cell_x": 0, "cell_z": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6857,6 +8716,8 @@ static func decode_m2c_map_capacity_place(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_map_probe(value: Dictionary) -> PackedByteArray:
@@ -6867,9 +8728,17 @@ static func encode_m2c_map_probe(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_map_probe(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_map_probe_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_map_probe_from(reader: ProtoReader) -> Dictionary:
 	var result := {"sequence": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6893,6 +8762,8 @@ static func decode_m2c_map_probe(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_navigate_input(value: Dictionary) -> PackedByteArray:
@@ -6905,9 +8776,17 @@ static func encode_m2c_navigate_input(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_navigate_input(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_navigate_input_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_navigate_input_from(reader: ProtoReader) -> Dictionary:
 	var result := {"acknowledged_sequence": 0, "points": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6916,7 +8795,15 @@ static func decode_m2c_navigate_input(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["points"].append(decode_navigation_path_point(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_navigation_path_point_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested NavigationPathPoint")
+						return {}
+					result["points"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6936,6 +8823,8 @@ static func decode_m2c_navigate_input(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_navigate_to(value: Dictionary) -> PackedByteArray:
@@ -6948,9 +8837,17 @@ static func encode_m2c_navigate_to(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_navigate_to(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_navigate_to_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_navigate_to_from(reader: ProtoReader) -> Dictionary:
 	var result := {"acknowledged_sequence": 0, "points": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -6959,7 +8856,15 @@ static func decode_m2c_navigate_to(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["points"].append(decode_navigation_path_point(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_navigation_path_point_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested NavigationPathPoint")
+						return {}
+					result["points"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -6979,6 +8884,8 @@ static func decode_m2c_navigate_to(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_open_npc_shop(value: Dictionary) -> PackedByteArray:
@@ -6996,9 +8903,17 @@ static func encode_m2c_open_npc_shop(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_open_npc_shop(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_open_npc_shop_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_open_npc_shop_from(reader: ProtoReader) -> Dictionary:
 	var result := {"npc_unit_id": 0, "items": [], "gold": 0, "inventory": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7007,7 +8922,15 @@ static func decode_m2c_open_npc_shop(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["items"].append(decode_shop_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_shop_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ShopItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -7017,7 +8940,15 @@ static func decode_m2c_open_npc_shop(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["inventory"] = decode_inventory_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_inventory_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested InventorySnapshot")
+						return {}
+					result["inventory"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7037,6 +8968,8 @@ static func decode_m2c_open_npc_shop(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_release_dead_player(value: Dictionary) -> PackedByteArray:
@@ -7063,9 +8996,17 @@ static func encode_m2c_release_dead_player(value: Dictionary) -> PackedByteArray
 
 static func decode_m2c_release_dead_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_release_dead_player_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_release_dead_player_from(reader: ProtoReader) -> Dictionary:
 	var result := {"released": false, "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "health": 0, "max_health": 0, "mana": 0, "max_mana": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7129,6 +9070,8 @@ static func decode_m2c_release_dead_player(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_repair_items(value: Dictionary) -> PackedByteArray:
@@ -7146,9 +9089,17 @@ static func encode_m2c_repair_items(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_repair_items(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_repair_items_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_repair_items_from(reader: ProtoReader) -> Dictionary:
 	var result := {"cost": 0, "gold": 0, "items": [], "inventory_recovery": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7162,12 +9113,28 @@ static func decode_m2c_repair_items(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["inventory_recovery"] = decode_inventory_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_inventory_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested InventorySnapshot")
+						return {}
+					result["inventory_recovery"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7187,6 +9154,8 @@ static func decode_m2c_repair_items(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_request_player_trade(value: Dictionary) -> PackedByteArray:
@@ -7198,13 +9167,29 @@ static func encode_m2c_request_player_trade(value: Dictionary) -> PackedByteArra
 
 static func decode_m2c_request_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_request_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_request_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["trade"] = decode_player_trade_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeSnapshot")
+						return {}
+					result["trade"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7224,6 +9209,8 @@ static func decode_m2c_request_player_trade(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_respond_player_trade(value: Dictionary) -> PackedByteArray:
@@ -7235,13 +9222,29 @@ static func encode_m2c_respond_player_trade(value: Dictionary) -> PackedByteArra
 
 static func decode_m2c_respond_player_trade(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_respond_player_trade_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_respond_player_trade_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["trade"] = decode_player_trade_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeSnapshot")
+						return {}
+					result["trade"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7261,6 +9264,8 @@ static func decode_m2c_respond_player_trade(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_revive_player(value: Dictionary) -> PackedByteArray:
@@ -7287,9 +9292,17 @@ static func encode_m2c_revive_player(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_revive_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_revive_player_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_revive_player_from(reader: ProtoReader) -> Dictionary:
 	var result := {"revived": false, "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "health": 0, "max_health": 0, "mana": 0, "max_mana": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7353,6 +9366,8 @@ static func decode_m2c_revive_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_sell_item(value: Dictionary) -> PackedByteArray:
@@ -7373,9 +9388,17 @@ static func encode_m2c_sell_item(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_sell_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_sell_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_sell_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_config_id": 0, "count": 0, "gold": 0, "item": null, "inventory_recovery": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7394,12 +9417,28 @@ static func decode_m2c_sell_item(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["item"] = decode_item_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["item"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["inventory_recovery"] = decode_inventory_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_inventory_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested InventorySnapshot")
+						return {}
+					result["inventory_recovery"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7419,6 +9458,8 @@ static func decode_m2c_sell_item(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_state_sync_bench(value: Dictionary) -> PackedByteArray:
@@ -7431,9 +9472,17 @@ static func encode_m2c_state_sync_bench(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_state_sync_bench(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_state_sync_bench_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_state_sync_bench_from(reader: ProtoReader) -> Dictionary:
 	var result := {"mode": 0, "sequence": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7462,6 +9511,8 @@ static func decode_m2c_state_sync_bench(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_toggle_auto_attack(value: Dictionary) -> PackedByteArray:
@@ -7480,9 +9531,17 @@ static func encode_m2c_toggle_auto_attack(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_toggle_auto_attack(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_toggle_auto_attack_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_toggle_auto_attack_from(reader: ProtoReader) -> Dictionary:
 	var result := {"enabled": false, "target_unit_id": 0, "phase": 0, "swing_start_at_ms": 0, "swing_interval_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7526,6 +9585,8 @@ static func decode_m2c_toggle_auto_attack(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_toggle_demo_door(value: Dictionary) -> PackedByteArray:
@@ -7538,9 +9599,17 @@ static func encode_m2c_toggle_demo_door(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_toggle_demo_door(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_toggle_demo_door_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_toggle_demo_door_from(reader: ProtoReader) -> Dictionary:
 	var result := {"closed": false, "changed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7569,6 +9638,8 @@ static func decode_m2c_toggle_demo_door(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_trigger_monster_signal(value: Dictionary) -> PackedByteArray:
@@ -7579,9 +9650,17 @@ static func encode_m2c_trigger_monster_signal(value: Dictionary) -> PackedByteAr
 
 static func decode_m2c_trigger_monster_signal(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_trigger_monster_signal_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_trigger_monster_signal_from(reader: ProtoReader) -> Dictionary:
 	var result := {"accepted": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7605,6 +9684,8 @@ static func decode_m2c_trigger_monster_signal(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_trigger_npc_interaction(value: Dictionary) -> PackedByteArray:
@@ -7615,9 +9696,17 @@ static func encode_m2c_trigger_npc_interaction(value: Dictionary) -> PackedByteA
 
 static func decode_m2c_trigger_npc_interaction(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_trigger_npc_interaction_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_trigger_npc_interaction_from(reader: ProtoReader) -> Dictionary:
 	var result := {"accepted": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7641,6 +9730,8 @@ static func decode_m2c_trigger_npc_interaction(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_update_player_trade_offer(value: Dictionary) -> PackedByteArray:
@@ -7652,13 +9743,29 @@ static func encode_m2c_update_player_trade_offer(value: Dictionary) -> PackedByt
 
 static func decode_m2c_update_player_trade_offer(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_update_player_trade_offer_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_update_player_trade_offer_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["trade"] = decode_player_trade_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeSnapshot")
+						return {}
+					result["trade"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7678,6 +9785,8 @@ static func decode_m2c_update_player_trade_offer(payload: PackedByteArray) -> Di
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_use_interactable(value: Dictionary) -> PackedByteArray:
@@ -7696,9 +9805,17 @@ static func encode_m2c_use_interactable(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_use_interactable(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_use_interactable_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_use_interactable_from(reader: ProtoReader) -> Dictionary:
 	var result := {"interactable_unit_id": 0, "items": [], "quests": [], "respawn_at_ms": 0, "proficiencies": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7707,12 +9824,28 @@ static func decode_m2c_use_interactable(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			4:
@@ -7722,7 +9855,15 @@ static func decode_m2c_use_interactable(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7742,6 +9883,8 @@ static func decode_m2c_use_interactable(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2c_use_item(value: Dictionary) -> PackedByteArray:
@@ -7763,18 +9906,42 @@ static func encode_m2c_use_item(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2c_use_item(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2c_use_item_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2c_use_item_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item": null, "buff": null, "global_cooldown_end_at_ms": 0, "item_cooldown_end_at_ms": 0, "inventory_recovery": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["item"] = decode_item_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["item"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["buff"] = decode_buff_public_view(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_buff_public_view_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested BuffPublicView")
+						return {}
+					result["buff"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -7789,7 +9956,15 @@ static func decode_m2c_use_item(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["inventory_recovery"] = decode_inventory_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_inventory_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested InventorySnapshot")
+						return {}
+					result["inventory_recovery"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -7809,6 +9984,8 @@ static func decode_m2c_use_item(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_claim_starter_dungeon_entry(value: Dictionary) -> PackedByteArray:
@@ -7819,9 +9996,17 @@ static func encode_m2g_claim_starter_dungeon_entry(value: Dictionary) -> PackedB
 
 static func decode_m2g_claim_starter_dungeon_entry(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_claim_starter_dungeon_entry_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_claim_starter_dungeon_entry_from(reader: ProtoReader) -> Dictionary:
 	var result := {"cooldown_end_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -7845,6 +10030,8 @@ static func decode_m2g_claim_starter_dungeon_entry(payload: PackedByteArray) -> 
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_enter_map(value: Dictionary) -> PackedByteArray:
@@ -7897,9 +10084,17 @@ static func encode_m2g_enter_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_enter_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_enter_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "actor_instance_id": 0, "fixed_update_ms": 0, "items": [], "map_instance_id": 0, "location_revision": 0, "y": 0.0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "channel_id": 0, "server_tick": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -7928,7 +10123,15 @@ static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			6:
 				if tag.wire == 2:
-					result["entities"].append(decode_map_entity_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["entities"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			7:
@@ -7943,7 +10146,15 @@ static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			9:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			10:
@@ -7963,7 +10174,15 @@ static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			13:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			14:
@@ -7993,12 +10212,28 @@ static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			19:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			20:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			21:
@@ -8028,6 +10263,8 @@ static func decode_m2g_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_initial_snapshot(value: Dictionary) -> PackedByteArray:
@@ -8038,9 +10275,17 @@ static func encode_m2g_initial_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_initial_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_initial_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_initial_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"demo_door_closed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -8064,6 +10309,8 @@ static func decode_m2g_initial_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_kick_players(value: Dictionary) -> PackedByteArray:
@@ -8076,13 +10323,29 @@ static func encode_m2g_kick_players(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_kick_players(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_kick_players_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_kick_players_from(reader: ProtoReader) -> Dictionary:
 	var result := {"players": [], "reason": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["players"].append(decode_kick_player_target(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_kick_player_target_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested KickPlayerTarget")
+						return {}
+					result["players"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -8092,6 +10355,8 @@ static func decode_m2g_kick_players(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_map_ready(value: Dictionary) -> PackedByteArray:
@@ -8114,9 +10379,17 @@ static func encode_m2g_map_ready(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_map_ready(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_map_ready_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_map_ready_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "y": 0.0, "character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8155,6 +10428,8 @@ static func decode_m2g_map_ready(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_player_offline(value: Dictionary) -> PackedByteArray:
@@ -8167,9 +10442,17 @@ static func encode_m2g_player_offline(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_player_offline(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_player_offline_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_player_offline_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "removed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -8198,6 +10481,8 @@ static func decode_m2g_player_offline(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_query_player_offline(value: Dictionary) -> PackedByteArray:
@@ -8210,9 +10495,17 @@ static func encode_m2g_query_player_offline(value: Dictionary) -> PackedByteArra
 
 static func decode_m2g_query_player_offline(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_query_player_offline_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_query_player_offline_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "completed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -8241,6 +10534,8 @@ static func decode_m2g_query_player_offline(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_rebind_player_gate(value: Dictionary) -> PackedByteArray:
@@ -8255,9 +10550,17 @@ static func encode_m2g_rebind_player_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_rebind_player_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_rebind_player_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_rebind_player_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"gate_name": "", "gate_epoch": 0, "location_revision": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8291,6 +10594,8 @@ static func decode_m2g_rebind_player_gate(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_request_seamless_handoff(value: Dictionary) -> PackedByteArray:
@@ -8317,9 +10622,17 @@ static func encode_m2g_request_seamless_handoff(value: Dictionary) -> PackedByte
 
 static func decode_m2g_request_seamless_handoff(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_request_seamless_handoff_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_request_seamless_handoff_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_id": 0, "unit_id": 0, "source_map_instance_id": 0, "source_actor_instance_id": 0, "gate_epoch": 0, "world_id": 0, "target_zone_map_id": 0, "chase_target_character_id": 0, "party_namespace": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -8368,6 +10681,8 @@ static func decode_m2g_request_seamless_handoff(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_second_enter_map(value: Dictionary) -> PackedByteArray:
@@ -8416,9 +10731,17 @@ static func encode_m2g_second_enter_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_second_enter_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_second_enter_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_id": 0, "unit_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_instance_id": 0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "channel_id": 0, "server_tick": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8447,7 +10770,15 @@ static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			6:
 				if tag.wire == 2:
-					result["entities"].append(decode_map_entity_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["entities"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			7:
@@ -8457,7 +10788,15 @@ static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			8:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			9:
@@ -8472,7 +10811,15 @@ static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			11:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			12:
@@ -8502,12 +10849,28 @@ static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			17:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			18:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			19:
@@ -8537,6 +10900,8 @@ static func decode_m2g_second_enter_map(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2g_transfer_player(value: Dictionary) -> PackedByteArray:
@@ -8604,9 +10969,17 @@ static func encode_m2g_transfer_player(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2g_transfer_player_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2g_transfer_player_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "unit_id": 0, "actor_instance_id": 0, "location_revision": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "y": 0.0, "map_host": null, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "starter_dungeon_cooldown_end_at_ms": 0, "known_skill_ids": [], "numerics": [], "proficiencies": [], "yaw": 0.0, "server_tick": 0, "movement_sequence": 0, "delta_cell_x": 0, "delta_cell_z": 0, "channel_id": 0, "seamless": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8655,7 +11028,15 @@ static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			10:
 				if tag.wire == 2:
-					result["entities"].append(decode_map_entity_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["entities"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			11:
@@ -8665,7 +11046,15 @@ static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			12:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			13:
@@ -8675,12 +11064,28 @@ static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			14:
 				if tag.wire == 2:
-					result["map_host"] = decode_map_host_endpoint(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_host_endpoint_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapHostEndpoint")
+						return {}
+					result["map_host"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			15:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			16:
@@ -8710,12 +11115,28 @@ static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			21:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			22:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			23:
@@ -8770,6 +11191,8 @@ static func decode_m2g_transfer_player(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2m_abort_player_transfer(value: Dictionary) -> PackedByteArray:
@@ -8780,9 +11203,17 @@ static func encode_m2m_abort_player_transfer(value: Dictionary) -> PackedByteArr
 
 static func decode_m2m_abort_player_transfer(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2m_abort_player_transfer_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2m_abort_player_transfer_from(reader: ProtoReader) -> Dictionary:
 	var result := {"transfer_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8796,6 +11227,8 @@ static func decode_m2m_abort_player_transfer(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2m_abort_player_transfer_response(value: Dictionary) -> PackedByteArray:
@@ -8808,9 +11241,17 @@ static func encode_m2m_abort_player_transfer_response(value: Dictionary) -> Pack
 
 static func decode_m2m_abort_player_transfer_response(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2m_abort_player_transfer_response_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2m_abort_player_transfer_response_from(reader: ProtoReader) -> Dictionary:
 	var result := {"transfer_id": "", "newly_aborted": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8839,6 +11280,8 @@ static func decode_m2m_abort_player_transfer_response(payload: PackedByteArray) 
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2m_commit_player_transfer(value: Dictionary) -> PackedByteArray:
@@ -8849,9 +11292,17 @@ static func encode_m2m_commit_player_transfer(value: Dictionary) -> PackedByteAr
 
 static func decode_m2m_commit_player_transfer(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2m_commit_player_transfer_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2m_commit_player_transfer_from(reader: ProtoReader) -> Dictionary:
 	var result := {"transfer_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8865,6 +11316,8 @@ static func decode_m2m_commit_player_transfer(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2m_commit_player_transfer_response(value: Dictionary) -> PackedByteArray:
@@ -8917,9 +11370,17 @@ static func encode_m2m_commit_player_transfer_response(value: Dictionary) -> Pac
 
 static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2m_commit_player_transfer_response_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2m_commit_player_transfer_response_from(reader: ProtoReader) -> Dictionary:
 	var result := {"transfer_id": "", "newly_committed": false, "map_id": 0, "unit_id": 0, "actor_instance_id": 0, "x": 0.0, "z": 0.0, "entities": [], "fixed_update_ms": 0, "items": [], "map_host_name": "", "map_instance_id": 0, "y": 0.0, "quests": [], "completed_quest_config_ids": [], "character_id": 0, "gold": 0, "owner_generation": 0, "yaw": 0.0, "server_tick": 0, "movement_sequence": 0, "channel_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -8958,7 +11419,15 @@ static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray)
 					reader.skip(tag.wire)
 			8:
 				if tag.wire == 2:
-					result["entities"].append(decode_map_entity_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_entity_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapEntitySnapshot")
+						return {}
+					result["entities"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			9:
@@ -8968,7 +11437,15 @@ static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray)
 					reader.skip(tag.wire)
 			10:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			11:
@@ -8988,7 +11465,15 @@ static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray)
 					reader.skip(tag.wire)
 			14:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			15:
@@ -9048,6 +11533,8 @@ static func decode_m2m_commit_player_transfer_response(payload: PackedByteArray)
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2m_prepare_player_transfer(value: Dictionary) -> PackedByteArray:
@@ -9059,13 +11546,29 @@ static func encode_m2m_prepare_player_transfer(value: Dictionary) -> PackedByteA
 
 static func decode_m2m_prepare_player_transfer(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2m_prepare_player_transfer_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2m_prepare_player_transfer_from(reader: ProtoReader) -> Dictionary:
 	var result := {"snapshot": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["snapshot"] = decode_player_transfer_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_transfer_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTransferSnapshot")
+						return {}
+					result["snapshot"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -9075,6 +11578,8 @@ static func decode_m2m_prepare_player_transfer(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2m_prepare_player_transfer_response(value: Dictionary) -> PackedByteArray:
@@ -9089,9 +11594,17 @@ static func encode_m2m_prepare_player_transfer_response(value: Dictionary) -> Pa
 
 static func decode_m2m_prepare_player_transfer_response(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2m_prepare_player_transfer_response_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2m_prepare_player_transfer_response_from(reader: ProtoReader) -> Dictionary:
 	var result := {"transfer_id": "", "stage": "", "actor_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -9125,6 +11638,8 @@ static func decode_m2m_prepare_player_transfer_response(payload: PackedByteArray
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2_mm_create_assigned_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -9136,13 +11651,29 @@ static func encode_m2_mm_create_assigned_dynamic_map(value: Dictionary) -> Packe
 
 static func decode_m2_mm_create_assigned_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2_mm_create_assigned_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2_mm_create_assigned_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"instance": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -9162,6 +11693,8 @@ static func decode_m2_mm_create_assigned_dynamic_map(payload: PackedByteArray) -
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2_mm_public_map_status(value: Dictionary) -> PackedByteArray:
@@ -9176,9 +11709,17 @@ static func encode_m2_mm_public_map_status(value: Dictionary) -> PackedByteArray
 
 static func decode_m2_mm_public_map_status(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2_mm_public_map_status_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2_mm_public_map_status_from(reader: ProtoReader) -> Dictionary:
 	var result := {"found": false, "player_count": 0, "reserved_count": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9212,6 +11753,8 @@ static func decode_m2_mm_public_map_status(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2_mm_release_public_map_reservation(value: Dictionary) -> PackedByteArray:
@@ -9222,9 +11765,17 @@ static func encode_m2_mm_release_public_map_reservation(value: Dictionary) -> Pa
 
 static func decode_m2_mm_release_public_map_reservation(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2_mm_release_public_map_reservation_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2_mm_release_public_map_reservation_from(reader: ProtoReader) -> Dictionary:
 	var result := {"released": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9248,6 +11799,8 @@ static func decode_m2_mm_release_public_map_reservation(payload: PackedByteArray
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2_mm_reserve_public_map(value: Dictionary) -> PackedByteArray:
@@ -9262,9 +11815,17 @@ static func encode_m2_mm_reserve_public_map(value: Dictionary) -> PackedByteArra
 
 static func decode_m2_mm_reserve_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2_mm_reserve_public_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2_mm_reserve_public_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"accepted": false, "expires_at_ms": 0, "host_occupied": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9298,6 +11859,8 @@ static func decode_m2_mm_reserve_public_map(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2s_create_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -9309,13 +11872,29 @@ static func encode_m2s_create_dynamic_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_m2s_create_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2s_create_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2s_create_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"instance": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -9335,6 +11914,8 @@ static func decode_m2s_create_dynamic_map(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2s_dispose_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -9345,9 +11926,17 @@ static func encode_m2s_dispose_dynamic_map(value: Dictionary) -> PackedByteArray
 
 static func decode_m2s_dispose_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2s_dispose_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2s_dispose_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"disposed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9371,6 +11960,8 @@ static func decode_m2s_dispose_dynamic_map(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_m2s_inspect_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -9383,9 +11974,17 @@ static func encode_m2s_inspect_dynamic_map(value: Dictionary) -> PackedByteArray
 
 static func decode_m2s_inspect_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_m2s_inspect_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_m2s_inspect_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"state": "", "map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -9414,6 +12013,8 @@ static func decode_m2s_inspect_dynamic_map(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_map_entity_snapshot(value: Dictionary) -> PackedByteArray:
@@ -9500,9 +12101,17 @@ static func encode_map_entity_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_map_entity_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_map_entity_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_map_entity_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "x": 0.0, "z": 0.0, "yaw": 0.0, "alive": false, "state": PackedByteArray(), "account": "", "cell_x": 0, "cell_z": 0, "numerics": [], "speed_cells_per_second": 0.0, "facing": 0, "y": 0.0, "buffs": [], "entity_type": 0, "config_id": 0, "display_name": "", "shop_enabled": false, "persistent_id": 0, "presentation_model_id": "", "presentation_state_id": 0, "owner_unit_id": 0, "owner_persistent_id": 0, "created_by_ability_id": 0, "quest_starter_config_ids": [], "quest_ender_config_ids": [], "shop_item_config_ids": [], "trainer_id": 0, "quest_enabled": false, "conversation_enabled": false, "training_enabled": false, "repair_enabled": false, "recovery_enabled": false, "presentation_loadout_id": "", "extension_capabilities": [], "runtime_profile_revision": 0, "owned_unit_reaction": 0, "auto_cast_ability_ids": [], "is_visual_mirror": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9551,7 +12160,15 @@ static func decode_map_entity_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			10:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			11:
@@ -9571,7 +12188,15 @@ static func decode_map_entity_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			14:
 				if tag.wire == 2:
-					result["buffs"].append(decode_buff_public_view(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_buff_public_view_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested BuffPublicView")
+						return {}
+					result["buffs"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			15:
@@ -9701,6 +12326,8 @@ static func decode_map_entity_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_map_host_endpoint(value: Dictionary) -> PackedByteArray:
@@ -9719,9 +12346,17 @@ static func encode_map_host_endpoint(value: Dictionary) -> PackedByteArray:
 
 static func decode_map_host_endpoint(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_map_host_endpoint_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_map_host_endpoint_from(reader: ProtoReader) -> Dictionary:
 	var result := {"name": "", "ip": "", "port": 0, "protocol": "", "audience": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -9750,6 +12385,8 @@ static func decode_map_host_endpoint(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_map_instance_snapshot(value: Dictionary) -> PackedByteArray:
@@ -9769,9 +12406,17 @@ static func encode_map_instance_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_map_instance_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_map_instance_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_map_instance_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0, "map_config_id": 0, "map_host_name": "", "dynamic": false, "map_host": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9795,11 +12440,21 @@ static func decode_map_instance_snapshot(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["map_host"] = decode_map_host_endpoint(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_host_endpoint_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapHostEndpoint")
+						return {}
+					result["map_host"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_m_create_assigned_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -9823,9 +12478,17 @@ static func encode_mm2_m_create_assigned_dynamic_map(value: Dictionary) -> Packe
 
 static func decode_mm2_m_create_assigned_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_m_create_assigned_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_m_create_assigned_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"request_id": "", "map_config_id": 0, "map_instance_id": 0, "channel_id": 0, "max_players": 0, "private_roster": null, "soft_max_players": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -9854,7 +12517,15 @@ static func decode_mm2_m_create_assigned_dynamic_map(payload: PackedByteArray) -
 					reader.skip(tag.wire)
 			6:
 				if tag.wire == 2:
-					result["private_roster"] = decode_private_map_roster(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_private_map_roster_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PrivateMapRoster")
+						return {}
+					result["private_roster"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			7:
@@ -9869,6 +12540,8 @@ static func decode_mm2_m_create_assigned_dynamic_map(payload: PackedByteArray) -
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_m_public_map_status(value: Dictionary) -> PackedByteArray:
@@ -9879,9 +12552,17 @@ static func encode_mm2_m_public_map_status(value: Dictionary) -> PackedByteArray
 
 static func decode_mm2_m_public_map_status(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_m_public_map_status_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_m_public_map_status_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9895,6 +12576,8 @@ static func decode_mm2_m_public_map_status(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_m_release_public_map_reservation(value: Dictionary) -> PackedByteArray:
@@ -9909,9 +12592,17 @@ static func encode_mm2_m_release_public_map_reservation(value: Dictionary) -> Pa
 
 static func decode_mm2_m_release_public_map_reservation(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_m_release_public_map_reservation_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_m_release_public_map_reservation_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0, "character_id": 0, "reservation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9935,6 +12626,8 @@ static func decode_mm2_m_release_public_map_reservation(payload: PackedByteArray
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_m_reserve_public_map(value: Dictionary) -> PackedByteArray:
@@ -9951,9 +12644,17 @@ static func encode_mm2_m_reserve_public_map(value: Dictionary) -> PackedByteArra
 
 static func decode_mm2_m_reserve_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_m_reserve_public_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_m_reserve_public_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0, "character_id": 0, "reservation_id": "", "max_occupancy": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -9982,6 +12683,8 @@ static func decode_mm2_m_reserve_public_map(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_s_acquire_public_map(value: Dictionary) -> PackedByteArray:
@@ -9999,13 +12702,29 @@ static func encode_mm2_s_acquire_public_map(value: Dictionary) -> PackedByteArra
 
 static func decode_mm2_s_acquire_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_s_acquire_public_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_s_acquire_public_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"instance": null, "channel_id": 0, "expires_at_ms": 0, "reservation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -10040,6 +12759,8 @@ static func decode_mm2_s_acquire_public_map(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_s_dynamic_map_disposed(value: Dictionary) -> PackedByteArray:
@@ -10050,9 +12771,17 @@ static func encode_mm2_s_dynamic_map_disposed(value: Dictionary) -> PackedByteAr
 
 static func decode_mm2_s_dynamic_map_disposed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_s_dynamic_map_disposed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_s_dynamic_map_disposed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"accepted": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10076,6 +12805,8 @@ static func decode_mm2_s_dynamic_map_disposed(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_s_list_public_maps(value: Dictionary) -> PackedByteArray:
@@ -10086,13 +12817,29 @@ static func encode_mm2_s_list_public_maps(value: Dictionary) -> PackedByteArray:
 
 static func decode_mm2_s_list_public_maps(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_s_list_public_maps_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_s_list_public_maps_from(reader: ProtoReader) -> Dictionary:
 	var result := {"channels": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["channels"].append(decode_public_map_channel_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_public_map_channel_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PublicMapChannelSnapshot")
+						return {}
+					result["channels"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -10112,6 +12859,8 @@ static func decode_mm2_s_list_public_maps(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_s_map_host_heartbeat(value: Dictionary) -> PackedByteArray:
@@ -10122,9 +12871,17 @@ static func encode_mm2_s_map_host_heartbeat(value: Dictionary) -> PackedByteArra
 
 static func decode_mm2_s_map_host_heartbeat(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_s_map_host_heartbeat_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_s_map_host_heartbeat_from(reader: ProtoReader) -> Dictionary:
 	var result := {"registered": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10148,6 +12905,8 @@ static func decode_mm2_s_map_host_heartbeat(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_s_party_action(value: Dictionary) -> PackedByteArray:
@@ -10161,18 +12920,42 @@ static func encode_mm2_s_party_action(value: Dictionary) -> PackedByteArray:
 
 static func decode_mm2_s_party_action(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_s_party_action_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_s_party_action_from(reader: ProtoReader) -> Dictionary:
 	var result := {"party": null, "invitations": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["party"] = decode_party_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_party_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PartySnapshot")
+						return {}
+					result["party"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["invitations"].append(decode_party_invitation_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_party_invitation_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PartyInvitationSnapshot")
+						return {}
+					result["invitations"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -10192,6 +12975,8 @@ static func decode_mm2_s_party_action(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_mm2_s_register_map_host(value: Dictionary) -> PackedByteArray:
@@ -10204,9 +12989,17 @@ static func encode_mm2_s_register_map_host(value: Dictionary) -> PackedByteArray
 
 static func decode_mm2_s_register_map_host(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_mm2_s_register_map_host_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_mm2_s_register_map_host_from(reader: ProtoReader) -> Dictionary:
 	var result := {"accepted": false, "lease_timeout_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10235,6 +13028,8 @@ static func decode_mm2_s_register_map_host(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_movement_continuation_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10265,9 +13060,17 @@ static func encode_movement_continuation_snapshot(value: Dictionary) -> PackedBy
 
 static func decode_movement_continuation_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_movement_continuation_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_movement_continuation_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"movement_sequence": 0, "input_x": 0, "input_z": 0, "moving": false, "target_cell_x": 0, "target_cell_z": 0, "remaining_step_ticks": 0, "elapsed_step_ticks": 0, "grid_goal_active": false, "grid_goal_cell_x": 0, "grid_goal_cell_z": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10326,6 +13129,8 @@ static func decode_movement_continuation_snapshot(payload: PackedByteArray) -> D
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_navigation_movement_state(value: Dictionary) -> PackedByteArray:
@@ -10348,9 +13153,17 @@ static func encode_navigation_movement_state(value: Dictionary) -> PackedByteArr
 
 static func decode_navigation_movement_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_navigation_movement_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_navigation_movement_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "acknowledged_sequence": 0, "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "moving": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10389,6 +13202,8 @@ static func decode_navigation_movement_state(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_navigation_path_point(value: Dictionary) -> PackedByteArray:
@@ -10403,9 +13218,17 @@ static func encode_navigation_path_point(value: Dictionary) -> PackedByteArray:
 
 static func decode_navigation_path_point(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_navigation_path_point_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_navigation_path_point_from(reader: ProtoReader) -> Dictionary:
 	var result := {"x": 0.0, "y": 0.0, "z": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 5:
@@ -10424,6 +13247,8 @@ static func decode_navigation_path_point(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_owned_summon_transfer_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10480,9 +13305,17 @@ static func encode_owned_summon_transfer_snapshot(value: Dictionary) -> PackedBy
 
 static func decode_owned_summon_transfer_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_owned_summon_transfer_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_owned_summon_transfer_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"ownership_slot": 0, "created_by_ability_id": 0, "definition_id": 0, "name": "", "model_id": "", "max_hp": 0, "max_mp": 0, "attack_damage": 0, "move_speed": 0.0, "attack_range": 0.0, "attack_interval_ms": 0, "attack_damage_school": 0, "attack_ability_id": 0, "follow_distance": 0.0, "teleport_distance": 0.0, "assist_owner": false, "initial_reaction": 0, "aggressive_acquire_range": 0.0, "reaction": 0, "abilities": [], "auto_cast_ability_ids": [], "resource_regen_amount": 0, "resource_regen_interval_ms": 0, "resource_regen_delay_after_spend_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10581,7 +13414,15 @@ static func decode_owned_summon_transfer_snapshot(payload: PackedByteArray) -> D
 					reader.skip(tag.wire)
 			20:
 				if tag.wire == 2:
-					result["abilities"].append(decode_owned_unit_ability_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_owned_unit_ability_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested OwnedUnitAbilitySnapshot")
+						return {}
+					result["abilities"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			21:
@@ -10606,6 +13447,8 @@ static func decode_owned_summon_transfer_snapshot(payload: PackedByteArray) -> D
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_owned_unit_ability_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10618,9 +13461,17 @@ static func encode_owned_unit_ability_snapshot(value: Dictionary) -> PackedByteA
 
 static func decode_owned_unit_ability_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_owned_unit_ability_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_owned_unit_ability_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"ability_id": 0, "auto_cast_by_default": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10634,6 +13485,8 @@ static func decode_owned_unit_ability_snapshot(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_party_invitation_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10650,9 +13503,17 @@ static func encode_party_invitation_snapshot(value: Dictionary) -> PackedByteArr
 
 static func decode_party_invitation_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_party_invitation_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_party_invitation_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"invitation_id": "", "party_id": 0, "leader_name": "", "expires_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -10676,6 +13537,8 @@ static func decode_party_invitation_snapshot(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_party_member_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10696,9 +13559,17 @@ static func encode_party_member_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_party_member_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_party_member_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_party_member_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_id": 0, "name": "", "level": 0, "map_id": 0, "map_instance_id": 0, "online": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10732,6 +13603,8 @@ static func decode_party_member_snapshot(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_party_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10750,9 +13623,17 @@ static func encode_party_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_party_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_party_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_party_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"party_id": 0, "leader_id": 0, "revision": 0, "capacity": 0, "members": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10776,11 +13657,21 @@ static func decode_party_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["members"].append(decode_party_member_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_party_member_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PartyMemberSnapshot")
+						return {}
+					result["members"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_location_recovery(value: Dictionary) -> PackedByteArray:
@@ -10807,9 +13698,17 @@ static func encode_player_location_recovery(value: Dictionary) -> PackedByteArra
 
 static func decode_player_location_recovery(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_location_recovery_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_location_recovery_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "account": "", "gate_name": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "actor_instance_id": 0, "character_id": 0, "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10858,6 +13757,8 @@ static func decode_player_location_recovery(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_location_snapshot(value: Dictionary) -> PackedByteArray:
@@ -10891,9 +13792,17 @@ static func encode_player_location_snapshot(value: Dictionary) -> PackedByteArra
 
 static func decode_player_location_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_location_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_location_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "account": "", "gate_name": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "actor_instance_id": 0, "revision": 0, "state": "", "map_host": null, "character_id": 0, "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -10942,7 +13851,15 @@ static func decode_player_location_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			10:
 				if tag.wire == 2:
-					result["map_host"] = decode_map_host_endpoint(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_host_endpoint_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapHostEndpoint")
+						return {}
+					result["map_host"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			11:
@@ -10957,6 +13874,8 @@ static func decode_player_location_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_module_state(value: Dictionary) -> PackedByteArray:
@@ -10971,9 +13890,17 @@ static func encode_player_module_state(value: Dictionary) -> PackedByteArray:
 
 static func decode_player_module_state(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_module_state_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_module_state_from(reader: ProtoReader) -> Dictionary:
 	var result := {"id": "", "version": 0, "payload": PackedByteArray()}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -10992,6 +13919,8 @@ static func decode_player_module_state(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_trade_item_offer(value: Dictionary) -> PackedByteArray:
@@ -11006,9 +13935,17 @@ static func encode_player_trade_item_offer(value: Dictionary) -> PackedByteArray
 
 static func decode_player_trade_item_offer(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_trade_item_offer_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_trade_item_offer_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_id": 0, "item_config_id": 0, "count": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11027,6 +13964,8 @@ static func decode_player_trade_item_offer(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_trade_participant(value: Dictionary) -> PackedByteArray:
@@ -11045,9 +13984,17 @@ static func encode_player_trade_participant(value: Dictionary) -> PackedByteArra
 
 static func decode_player_trade_participant(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_trade_participant_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_trade_participant_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "display_name": "", "gold": 0, "items": [], "confirmed": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11066,7 +14013,15 @@ static func decode_player_trade_participant(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			4:
 				if tag.wire == 2:
-					result["items"].append(decode_player_trade_item_offer(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_item_offer_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeItemOffer")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			5:
@@ -11076,6 +14031,8 @@ static func decode_player_trade_participant(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_trade_snapshot(value: Dictionary) -> PackedByteArray:
@@ -11096,9 +14053,17 @@ static func encode_player_trade_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_player_trade_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_trade_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_trade_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"trade_id": "", "requester": null, "target": null, "phase": 0, "expire_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -11107,12 +14072,28 @@ static func decode_player_trade_snapshot(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["requester"] = decode_player_trade_participant(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_participant_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeParticipant")
+						return {}
+					result["requester"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["target"] = decode_player_trade_participant(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_trade_participant_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerTradeParticipant")
+						return {}
+					result["target"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			4:
@@ -11127,6 +14108,8 @@ static func decode_player_trade_snapshot(payload: PackedByteArray) -> Dictionary
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_player_transfer_snapshot(value: Dictionary) -> PackedByteArray:
@@ -11222,9 +14205,17 @@ static func encode_player_transfer_snapshot(value: Dictionary) -> PackedByteArra
 
 static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_player_transfer_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_player_transfer_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"schema_version": 0, "transfer_id": "", "unit_id": 0, "account": "", "source_map_id": 0, "target_map_id": 0, "gate_name": "", "speed_cells_per_second": 0.0, "facing": 0, "alive": false, "numerics": [], "items": [], "source_map_instance_id": 0, "target_map_instance_id": 0, "buffs": [], "skill": null, "quests": [], "completed_quest_config_ids": [], "persistence_revision": 0, "character_id": 0, "gold": 0, "progression_revision": 0, "runtime_revision": 0, "wallet_revision": 0, "inventory_revision": 0, "quest_revision": 0, "starter_dungeon": null, "gate_epoch": 0, "player_config_id": 0, "owned_summons": [], "display_name": "", "module_states": [], "has_target_position_override": false, "target_x": 0.0, "target_y": 0.0, "target_z": 0.0, "target_yaw": 0.0, "movement_continuation": null, "periodic_save_remaining_ms": 0, "engagement_target_character_id": 0, "engagement_expires_at_ms": 0, "seamless": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11278,12 +14269,28 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			12:
 				if tag.wire == 2:
-					result["numerics"].append(decode_unit_numeric_delta(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_unit_numeric_delta_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested UnitNumericDelta")
+						return {}
+					result["numerics"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			13:
 				if tag.wire == 2:
-					result["items"].append(decode_item_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemSnapshot")
+						return {}
+					result["items"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			14:
@@ -11298,17 +14305,41 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			16:
 				if tag.wire == 2:
-					result["buffs"].append(decode_buff_transfer_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_buff_transfer_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested BuffTransferSnapshot")
+						return {}
+					result["buffs"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			17:
 				if tag.wire == 2:
-					result["skill"] = decode_skill_transfer_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_transfer_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillTransferSnapshot")
+						return {}
+					result["skill"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			18:
 				if tag.wire == 2:
-					result["quests"].append(decode_quest_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestSnapshot")
+						return {}
+					result["quests"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			19:
@@ -11358,7 +14389,15 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			29:
 				if tag.wire == 2:
-					result["starter_dungeon"] = decode_starter_dungeon_cooldown_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_starter_dungeon_cooldown_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested StarterDungeonCooldownSnapshot")
+						return {}
+					result["starter_dungeon"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			30:
@@ -11373,7 +14412,15 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			32:
 				if tag.wire == 2:
-					result["owned_summons"].append(decode_owned_summon_transfer_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_owned_summon_transfer_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested OwnedSummonTransferSnapshot")
+						return {}
+					result["owned_summons"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			33:
@@ -11383,7 +14430,15 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			34:
 				if tag.wire == 2:
-					result["module_states"].append(decode_player_module_state(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_module_state_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerModuleState")
+						return {}
+					result["module_states"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			35:
@@ -11413,7 +14468,15 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			40:
 				if tag.wire == 2:
-					result["movement_continuation"] = decode_movement_continuation_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_movement_continuation_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MovementContinuationSnapshot")
+						return {}
+					result["movement_continuation"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			41:
@@ -11438,6 +14501,8 @@ static func decode_player_transfer_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_private_map_roster(value: Dictionary) -> PackedByteArray:
@@ -11448,9 +14513,17 @@ static func encode_private_map_roster(value: Dictionary) -> PackedByteArray:
 
 static func decode_private_map_roster(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_private_map_roster_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_private_map_roster_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_ids": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11459,6 +14532,8 @@ static func decode_private_map_roster(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_public_map_channel_snapshot(value: Dictionary) -> PackedByteArray:
@@ -11478,13 +14553,29 @@ static func encode_public_map_channel_snapshot(value: Dictionary) -> PackedByteA
 
 static func decode_public_map_channel_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_public_map_channel_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_public_map_channel_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"instance": null, "channel_id": 0, "player_count": 0, "reserved_count": 0, "max_players": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -11509,6 +14600,8 @@ static func decode_public_map_channel_snapshot(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_public_map_line(value: Dictionary) -> PackedByteArray:
@@ -11527,9 +14620,17 @@ static func encode_public_map_line(value: Dictionary) -> PackedByteArray:
 
 static func decode_public_map_line(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_public_map_line_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_public_map_line_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0, "channel_id": 0, "player_count": 0, "reserved_count": 0, "max_players": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11558,6 +14659,8 @@ static func decode_public_map_line(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_quest_objective_snapshot(value: Dictionary) -> PackedByteArray:
@@ -11572,9 +14675,17 @@ static func encode_quest_objective_snapshot(value: Dictionary) -> PackedByteArra
 
 static func decode_quest_objective_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_quest_objective_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_quest_objective_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"objective_id": 0, "current": 0, "required": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11593,6 +14704,8 @@ static func decode_quest_objective_snapshot(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_quest_snapshot(value: Dictionary) -> PackedByteArray:
@@ -11611,9 +14724,17 @@ static func encode_quest_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_quest_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_quest_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_quest_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"quest_config_id": 0, "objectives": [], "revision": 0, "ready_to_complete": false, "status": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11622,7 +14743,15 @@ static func decode_quest_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["objectives"].append(decode_quest_objective_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_quest_objective_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested QuestObjectiveSnapshot")
+						return {}
+					result["objectives"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -11642,6 +14771,8 @@ static func decode_quest_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2c_create_character(value: Dictionary) -> PackedByteArray:
@@ -11655,18 +14786,42 @@ static func encode_s2c_create_character(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2c_create_character(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2c_create_character_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2c_create_character_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character": null, "characters": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["character"] = decode_character_summary(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_character_summary_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CharacterSummary")
+						return {}
+					result["character"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["characters"].append(decode_character_summary(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_character_summary_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CharacterSummary")
+						return {}
+					result["characters"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -11686,6 +14841,8 @@ static func decode_s2c_create_character(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2c_get_login_service_addr(value: Dictionary) -> PackedByteArray:
@@ -11700,9 +14857,17 @@ static func encode_s2c_get_login_service_addr(value: Dictionary) -> PackedByteAr
 
 static func decode_s2c_get_login_service_addr(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2c_get_login_service_addr_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2c_get_login_service_addr_from(reader: ProtoReader) -> Dictionary:
 	var result := {"name": "", "ip": "", "port": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -11736,6 +14901,8 @@ static func decode_s2c_get_login_service_addr(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2c_login(value: Dictionary) -> PackedByteArray:
@@ -11762,9 +14929,17 @@ static func encode_s2c_login(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2c_login(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2c_login_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2c_login_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "service": "", "login_count": 0, "token": "", "gate_name": "", "gate_ip": "", "gate_port": 0, "characters": [], "selected_character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -11803,7 +14978,15 @@ static func decode_s2c_login(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			8:
 				if tag.wire == 2:
-					result["characters"].append(decode_character_summary(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_character_summary_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CharacterSummary")
+						return {}
+					result["characters"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			9:
@@ -11828,6 +15011,8 @@ static func decode_s2c_login(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2c_mailbox_parity(value: Dictionary) -> PackedByteArray:
@@ -11840,9 +15025,17 @@ static func encode_s2c_mailbox_parity(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2c_mailbox_parity(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2c_mailbox_parity_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2c_mailbox_parity_from(reader: ProtoReader) -> Dictionary:
 	var result := {"elapsed_ms": 0, "max_server_concurrency": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11871,6 +15064,8 @@ static func decode_s2c_mailbox_parity(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2c_register(value: Dictionary) -> PackedByteArray:
@@ -11884,9 +15079,17 @@ static func encode_s2c_register(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2c_register(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2c_register_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2c_register_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "character": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -11895,7 +15098,15 @@ static func decode_s2c_register(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["character"] = decode_character_summary(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_character_summary_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested CharacterSummary")
+						return {}
+					result["character"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -11915,6 +15126,8 @@ static func decode_s2c_register(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2c_runtime_ping(value: Dictionary) -> PackedByteArray:
@@ -11927,9 +15140,17 @@ static func encode_s2c_runtime_ping(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2c_runtime_ping(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2c_runtime_ping_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2c_runtime_ping_from(reader: ProtoReader) -> Dictionary:
 	var result := {"seq": 0, "payload": PackedByteArray()}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11958,6 +15179,8 @@ static func decode_s2c_runtime_ping(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2g_client_broadcast(value: Dictionary) -> PackedByteArray:
@@ -11972,9 +15195,17 @@ static func encode_s2g_client_broadcast(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2g_client_broadcast(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2g_client_broadcast_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2g_client_broadcast_from(reader: ProtoReader) -> Dictionary:
 	var result := {"target_unit_ids": [], "frame": PackedByteArray(), "delivery_class": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -11993,6 +15224,8 @@ static func decode_s2g_client_broadcast(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2g_client_broadcast_batch(value: Dictionary) -> PackedByteArray:
@@ -12005,13 +15238,29 @@ static func encode_s2g_client_broadcast_batch(value: Dictionary) -> PackedByteAr
 
 static func decode_s2g_client_broadcast_batch(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2g_client_broadcast_batch_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2g_client_broadcast_batch_from(reader: ProtoReader) -> Dictionary:
 	var result := {"batches": [], "delivery_class": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["batches"].append(decode_client_broadcast_batch_item(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_client_broadcast_batch_item_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ClientBroadcastBatchItem")
+						return {}
+					result["batches"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -12021,6 +15270,8 @@ static func decode_s2g_client_broadcast_batch(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2g_probe_gate(value: Dictionary) -> PackedByteArray:
@@ -12031,9 +15282,17 @@ static func encode_s2g_probe_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2g_probe_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2g_probe_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2g_probe_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"requester": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -12047,6 +15306,8 @@ static func decode_s2g_probe_gate(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_allocate_player_unit_id(value: Dictionary) -> PackedByteArray:
@@ -12059,9 +15320,17 @@ static func encode_s2l_allocate_player_unit_id(value: Dictionary) -> PackedByteA
 
 static func decode_s2l_allocate_player_unit_id(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_allocate_player_unit_id_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_allocate_player_unit_id_from(reader: ProtoReader) -> Dictionary:
 	var result := {"account": "", "character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -12080,6 +15349,8 @@ static func decode_s2l_allocate_player_unit_id(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_commit_player_location(value: Dictionary) -> PackedByteArray:
@@ -12108,9 +15379,17 @@ static func encode_s2l_commit_player_location(value: Dictionary) -> PackedByteAr
 
 static func decode_s2l_commit_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_commit_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_commit_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "operation_id": "", "gate_name": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "actor_instance_id": 0, "character_id": 0, "owner_generation": 0, "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12169,6 +15448,8 @@ static func decode_s2l_commit_player_location(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_lock_player_location(value: Dictionary) -> PackedByteArray:
@@ -12187,9 +15468,17 @@ static func encode_s2l_lock_player_location(value: Dictionary) -> PackedByteArra
 
 static func decode_s2l_lock_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_lock_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_lock_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "expected_revision": 0, "expected_actor_instance_id": 0, "operation_id": "", "state": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12223,6 +15512,8 @@ static func decode_s2l_lock_player_location(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_rebind_player_gate(value: Dictionary) -> PackedByteArray:
@@ -12251,9 +15542,17 @@ static func encode_s2l_rebind_player_gate(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2l_rebind_player_gate(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_rebind_player_gate_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_rebind_player_gate_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "character_id": 0, "expected_actor_instance_id": 0, "expected_revision": 0, "expected_gate_name": "", "next_gate_name": "", "expected_gate_epoch": 0, "operation_id": "", "map_host_name": "", "owner_generation": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12312,6 +15611,8 @@ static func decode_s2l_rebind_player_gate(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_recover_player_locations(value: Dictionary) -> PackedByteArray:
@@ -12326,9 +15627,17 @@ static func encode_s2l_recover_player_locations(value: Dictionary) -> PackedByte
 
 static func decode_s2l_recover_player_locations(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_recover_player_locations_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_recover_player_locations_from(reader: ProtoReader) -> Dictionary:
 	var result := {"owner_name": "", "locations": [], "owner_generation": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -12337,7 +15646,15 @@ static func decode_s2l_recover_player_locations(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["locations"].append(decode_player_location_recovery(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_player_location_recovery_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PlayerLocationRecovery")
+						return {}
+					result["locations"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -12352,6 +15669,8 @@ static func decode_s2l_recover_player_locations(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_register_map_instance(value: Dictionary) -> PackedByteArray:
@@ -12367,13 +15686,29 @@ static func encode_s2l_register_map_instance(value: Dictionary) -> PackedByteArr
 
 static func decode_s2l_register_map_instance(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_register_map_instance_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_register_map_instance_from(reader: ProtoReader) -> Dictionary:
 	var result := {"instance": null, "owner_generation": 0, "lease_timeout_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["instance"] = decode_map_instance_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_instance_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapInstanceSnapshot")
+						return {}
+					result["instance"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -12393,6 +15728,8 @@ static func decode_s2l_register_map_instance(payload: PackedByteArray) -> Dictio
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_register_player_location(value: Dictionary) -> PackedByteArray:
@@ -12421,9 +15758,17 @@ static func encode_s2l_register_player_location(value: Dictionary) -> PackedByte
 
 static func decode_s2l_register_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_register_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_register_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "account": "", "gate_name": "", "map_host_name": "", "map_id": 0, "map_instance_id": 0, "actor_instance_id": 0, "character_id": 0, "owner_generation": 0, "gate_epoch": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12482,6 +15827,8 @@ static func decode_s2l_register_player_location(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_remove_map_instance(value: Dictionary) -> PackedByteArray:
@@ -12496,9 +15843,17 @@ static func encode_s2l_remove_map_instance(value: Dictionary) -> PackedByteArray
 
 static func decode_s2l_remove_map_instance(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_remove_map_instance_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_remove_map_instance_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0, "expected_map_host_name": "", "expected_owner_generation": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12522,6 +15877,8 @@ static func decode_s2l_remove_map_instance(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_remove_player_location(value: Dictionary) -> PackedByteArray:
@@ -12534,9 +15891,17 @@ static func encode_s2l_remove_player_location(value: Dictionary) -> PackedByteAr
 
 static func decode_s2l_remove_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_remove_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_remove_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12555,6 +15920,8 @@ static func decode_s2l_remove_player_location(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_resolve_map_instance(value: Dictionary) -> PackedByteArray:
@@ -12565,9 +15932,17 @@ static func encode_s2l_resolve_map_instance(value: Dictionary) -> PackedByteArra
 
 static func decode_s2l_resolve_map_instance(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_resolve_map_instance_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_resolve_map_instance_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12581,6 +15956,8 @@ static func decode_s2l_resolve_map_instance(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_resolve_player_location(value: Dictionary) -> PackedByteArray:
@@ -12595,9 +15972,17 @@ static func encode_s2l_resolve_player_location(value: Dictionary) -> PackedByteA
 
 static func decode_s2l_resolve_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_resolve_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_resolve_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "account": "", "character_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12621,6 +16006,8 @@ static func decode_s2l_resolve_player_location(payload: PackedByteArray) -> Dict
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_resolve_player_locations(value: Dictionary) -> PackedByteArray:
@@ -12631,9 +16018,17 @@ static func encode_s2l_resolve_player_locations(value: Dictionary) -> PackedByte
 
 static func decode_s2l_resolve_player_locations(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_resolve_player_locations_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_resolve_player_locations_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_ids": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12647,6 +16042,8 @@ static func decode_s2l_resolve_player_locations(payload: PackedByteArray) -> Dic
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2l_unlock_player_location(value: Dictionary) -> PackedByteArray:
@@ -12659,9 +16056,17 @@ static func encode_s2l_unlock_player_location(value: Dictionary) -> PackedByteAr
 
 static func decode_s2l_unlock_player_location(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2l_unlock_player_location_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2l_unlock_player_location_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12680,6 +16085,8 @@ static func decode_s2l_unlock_player_location(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2m_create_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -12695,9 +16102,17 @@ static func encode_s2m_create_dynamic_map(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2m_create_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2m_create_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2m_create_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_config_id": 0, "request_id": "", "private_roster": null}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12711,7 +16126,15 @@ static func decode_s2m_create_dynamic_map(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["private_roster"] = decode_private_map_roster(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_private_map_roster_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PrivateMapRoster")
+						return {}
+					result["private_roster"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			90:
@@ -12721,6 +16144,8 @@ static func decode_s2m_create_dynamic_map(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2m_dispose_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -12731,9 +16156,17 @@ static func encode_s2m_dispose_dynamic_map(value: Dictionary) -> PackedByteArray
 
 static func decode_s2m_dispose_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2m_dispose_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2m_dispose_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12747,6 +16180,8 @@ static func decode_s2m_dispose_dynamic_map(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2m_inspect_dynamic_map(value: Dictionary) -> PackedByteArray:
@@ -12757,9 +16192,17 @@ static func encode_s2m_inspect_dynamic_map(value: Dictionary) -> PackedByteArray
 
 static func decode_s2m_inspect_dynamic_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2m_inspect_dynamic_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2m_inspect_dynamic_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"request_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -12773,6 +16216,8 @@ static func decode_s2m_inspect_dynamic_map(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_acquire_public_map(value: Dictionary) -> PackedByteArray:
@@ -12791,9 +16236,17 @@ static func encode_s2_mm_acquire_public_map(value: Dictionary) -> PackedByteArra
 
 static func decode_s2_mm_acquire_public_map(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_acquire_public_map_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_acquire_public_map_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_config_id": 0, "character_id": 0, "preferred_instance_id": 0, "chase_target_character_id": 0, "party_namespace": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12827,6 +16280,8 @@ static func decode_s2_mm_acquire_public_map(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_dynamic_map_disposed(value: Dictionary) -> PackedByteArray:
@@ -12845,9 +16300,17 @@ static func encode_s2_mm_dynamic_map_disposed(value: Dictionary) -> PackedByteAr
 
 static func decode_s2_mm_dynamic_map_disposed(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_dynamic_map_disposed_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_dynamic_map_disposed_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_host_name": "", "generation": 0, "request_id": "", "map_config_id": 0, "map_instance_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -12881,6 +16344,8 @@ static func decode_s2_mm_dynamic_map_disposed(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_list_public_maps(value: Dictionary) -> PackedByteArray:
@@ -12891,9 +16356,17 @@ static func encode_s2_mm_list_public_maps(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2_mm_list_public_maps(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_list_public_maps_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_list_public_maps_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_config_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -12907,6 +16380,8 @@ static func decode_s2_mm_list_public_maps(payload: PackedByteArray) -> Dictionar
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_map_host_heartbeat(value: Dictionary) -> PackedByteArray:
@@ -12931,9 +16406,17 @@ static func encode_s2_mm_map_host_heartbeat(value: Dictionary) -> PackedByteArra
 
 static func decode_s2_mm_map_host_heartbeat(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_map_host_heartbeat_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_map_host_heartbeat_from(reader: ProtoReader) -> Dictionary:
 	var result := {"map_host_name": "", "generation": 0, "static_map_count": 0, "dynamic_map_count": 0, "player_count": 0, "max_maps": 0, "max_players": 0, "map_config_ids": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -12982,6 +16465,8 @@ static func decode_s2_mm_map_host_heartbeat(payload: PackedByteArray) -> Diction
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_party_action(value: Dictionary) -> PackedByteArray:
@@ -13009,9 +16494,17 @@ static func encode_s2_mm_party_action(value: Dictionary) -> PackedByteArray:
 
 static func decode_s2_mm_party_action(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_party_action_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_party_action_from(reader: ProtoReader) -> Dictionary:
 	var result := {"namespace": "", "actor": null, "action": 0, "operation_id": "", "party_id": 0, "revision": 0, "target_character_id": 0, "invitation_id": "", "accept": false}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
@@ -13020,7 +16513,15 @@ static func decode_s2_mm_party_action(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["actor"] = decode_party_member_snapshot(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_party_member_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested PartyMemberSnapshot")
+						return {}
+					result["actor"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			3:
@@ -13065,6 +16566,8 @@ static func decode_s2_mm_party_action(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_record_zone_crossing(value: Dictionary) -> PackedByteArray:
@@ -13081,9 +16584,17 @@ static func encode_s2_mm_record_zone_crossing(value: Dictionary) -> PackedByteAr
 
 static func decode_s2_mm_record_zone_crossing(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_record_zone_crossing_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_record_zone_crossing_from(reader: ProtoReader) -> Dictionary:
 	var result := {"character_id": 0, "map_config_id": 0, "map_instance_id": 0, "channel_id": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13107,6 +16618,8 @@ static func decode_s2_mm_record_zone_crossing(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_s2_mm_register_map_host(value: Dictionary) -> PackedByteArray:
@@ -13134,13 +16647,29 @@ static func encode_s2_mm_register_map_host(value: Dictionary) -> PackedByteArray
 
 static func decode_s2_mm_register_map_host(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_s2_mm_register_map_host_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_s2_mm_register_map_host_from(reader: ProtoReader) -> Dictionary:
 	var result := {"endpoint": null, "generation": 0, "static_map_count": 0, "dynamic_map_count": 0, "player_count": 0, "assignments": [], "max_maps": 0, "max_players": 0, "map_config_ids": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 2:
-					result["endpoint"] = decode_map_host_endpoint(reader.bytes_value())
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_map_host_endpoint_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested MapHostEndpoint")
+						return {}
+					result["endpoint"] = sub_value
 				else:
 					reader.skip(tag.wire)
 			2:
@@ -13165,7 +16694,15 @@ static func decode_s2_mm_register_map_host(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			6:
 				if tag.wire == 2:
-					result["assignments"].append(decode_dynamic_map_assignment_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_dynamic_map_assignment_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested DynamicMapAssignmentSnapshot")
+						return {}
+					result["assignments"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			7:
@@ -13190,6 +16727,8 @@ static func decode_s2_mm_register_map_host(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_shop_item_snapshot(value: Dictionary) -> PackedByteArray:
@@ -13206,9 +16745,17 @@ static func encode_shop_item_snapshot(value: Dictionary) -> PackedByteArray:
 
 static func decode_shop_item_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_shop_item_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_shop_item_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"item_config_id": 0, "buy_price": 0, "sell_price": 0, "purchase_count": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13232,6 +16779,8 @@ static func decode_shop_item_snapshot(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_skill_cooldown_snapshot(value: Dictionary) -> PackedByteArray:
@@ -13244,9 +16793,17 @@ static func encode_skill_cooldown_snapshot(value: Dictionary) -> PackedByteArray
 
 static func decode_skill_cooldown_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_skill_cooldown_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_skill_cooldown_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"skill_id": 0, "cooldown_end_at_ms": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13260,6 +16817,8 @@ static func decode_skill_cooldown_snapshot(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_skill_proficiency_snapshot(value: Dictionary) -> PackedByteArray:
@@ -13274,9 +16833,17 @@ static func encode_skill_proficiency_snapshot(value: Dictionary) -> PackedByteAr
 
 static func decode_skill_proficiency_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_skill_proficiency_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_skill_proficiency_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"proficiency_id": 0, "rank": 0, "maximum_rank": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13295,6 +16862,8 @@ static func decode_skill_proficiency_snapshot(payload: PackedByteArray) -> Dicti
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_skill_transfer_snapshot(value: Dictionary) -> PackedByteArray:
@@ -13313,9 +16882,17 @@ static func encode_skill_transfer_snapshot(value: Dictionary) -> PackedByteArray
 
 static func decode_skill_transfer_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_skill_transfer_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_skill_transfer_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"global_cooldown_end_at_ms": 0, "cooldowns": [], "item_cooldowns": [], "known_skill_ids": [], "proficiencies": []}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13324,12 +16901,28 @@ static func decode_skill_transfer_snapshot(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			2:
 				if tag.wire == 2:
-					result["cooldowns"].append(decode_skill_cooldown_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_cooldown_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillCooldownSnapshot")
+						return {}
+					result["cooldowns"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			3:
 				if tag.wire == 2:
-					result["item_cooldowns"].append(decode_item_cooldown_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_item_cooldown_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested ItemCooldownSnapshot")
+						return {}
+					result["item_cooldowns"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			4:
@@ -13339,11 +16932,21 @@ static func decode_skill_transfer_snapshot(payload: PackedByteArray) -> Dictiona
 					reader.skip(tag.wire)
 			5:
 				if tag.wire == 2:
-					result["proficiencies"].append(decode_skill_proficiency_snapshot(reader.bytes_value()))
+					var sub_bytes := reader.bytes_value()
+					if reader.corrupted:
+						return {}
+					var sub_reader := ProtoReader.new(sub_bytes)
+					var sub_value := _decode_skill_proficiency_snapshot_from(sub_reader)
+					if sub_reader.corrupted:
+						reader._fail("corrupted nested SkillProficiencySnapshot")
+						return {}
+					result["proficiencies"].append(sub_value)
 				else:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_starter_dungeon_cooldown_snapshot(value: Dictionary) -> PackedByteArray:
@@ -13356,9 +16959,17 @@ static func encode_starter_dungeon_cooldown_snapshot(value: Dictionary) -> Packe
 
 static func decode_starter_dungeon_cooldown_snapshot(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_starter_dungeon_cooldown_snapshot_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_starter_dungeon_cooldown_snapshot_from(reader: ProtoReader) -> Dictionary:
 	var result := {"cooldown_end_at_ms": 0, "operation_id": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13372,6 +16983,8 @@ static func decode_starter_dungeon_cooldown_snapshot(payload: PackedByteArray) -
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_unit_numeric_delta(value: Dictionary) -> PackedByteArray:
@@ -13386,9 +16999,17 @@ static func encode_unit_numeric_delta(value: Dictionary) -> PackedByteArray:
 
 static func decode_unit_numeric_delta(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_unit_numeric_delta_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_unit_numeric_delta_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "numeric_type": 0, "value": 0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13407,6 +17028,8 @@ static func decode_unit_numeric_delta(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 
 static func encode_unit_state_delta(value: Dictionary) -> PackedByteArray:
@@ -13433,9 +17056,17 @@ static func encode_unit_state_delta(value: Dictionary) -> PackedByteArray:
 
 static func decode_unit_state_delta(payload: PackedByteArray) -> Dictionary:
 	var reader := ProtoReader.new(payload)
+	var result := _decode_unit_state_delta_from(reader)
+	if reader.corrupted:
+		return {}
+	return result
+
+static func _decode_unit_state_delta_from(reader: ProtoReader) -> Dictionary:
 	var result := {"unit_id": 0, "dirty_mask_low": 0, "dirty_mask_high": 0, "x": 0.0, "y": 0.0, "speed_cells_per_second": 0.0, "alive": false, "z": 0.0, "yaw": 0.0}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			1:
 				if tag.wire == 0:
@@ -13484,5 +17115,7 @@ static func decode_unit_state_delta(payload: PackedByteArray) -> Dictionary:
 					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 

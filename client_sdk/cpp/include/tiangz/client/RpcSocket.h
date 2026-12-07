@@ -1,16 +1,19 @@
 #pragma once
 
-#include <chrono>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tiangz/client/Frame.h"
 #include "tiangz/client/Protocol.h"
@@ -35,7 +38,12 @@ class RpcSocket final {
     });
   }
 
-  ~RpcSocket() { Close(); }
+  ~RpcSocket() noexcept {
+    try {
+      Close();
+    } catch (...) {
+    }
+  }
   RpcSocket(const RpcSocket&) = delete;
   RpcSocket& operator=(const RpcSocket&) = delete;
 
@@ -56,32 +64,49 @@ class RpcSocket final {
     if (!IsConnected()) throw std::runtime_error("RPC socket is not connected");
     const auto rpcId = AllocateRpcId();
     request.rpcId = rpcId;
+    const auto requestFrame = PackFrame(descriptor.requestCode, TRequestCodec::Encode(request));
     Pending pending;
     pending.responseCode = descriptor.responseCode;
     pending.deadline = Clock::now() + timeout;
     std::function<void(TResponse)> success = std::forward<TSuccess>(onSuccess);
     ErrorHandler reject = std::forward<TFailure>(onError);
     pending.resolve = [rpcId, name = std::string(descriptor.name),
-                       success = std::move(success), reject](const Bytes& frame) {
+                       success = std::move(success), reject](const Bytes& responseFrame) {
+      std::optional<TResponse> decoded;
       try {
-        auto response = TResponseCodec::Decode(FramePayload(frame));
+        auto response = TResponseCodec::Decode(FramePayload(responseFrame));
         if (!response.rpcId.has_value() || *response.rpcId != rpcId) {
           throw std::runtime_error(name + " response rpcId mismatch");
         }
         if (response.error.value_or(0) != 0) {
           throw std::runtime_error(response.message.value_or(name));
         }
-        success(std::move(response));
+        decoded.emplace(std::move(response));
       } catch (const std::exception& error) {
         reject(error.what());
+        return;
+      } catch (...) {
+        reject(name + " response decode failed");
+        return;
       }
+      success(std::move(*decoded));
     };
     pending.reject = std::move(reject);
     pending_[rpcId] = std::move(pending);
-    if (!transport_->Send(PackFrame(descriptor.requestCode, TRequestCodec::Encode(request)))) {
-      auto failed = std::move(pending_.at(rpcId));
+    bool sent = false;
+    try {
+      sent = transport_->Send(requestFrame);
+    } catch (...) {
       pending_.erase(rpcId);
-      failed.reject("transport rejected RPC frame");
+      throw;
+    }
+    if (!sent) {
+      const auto iterator = pending_.find(rpcId);
+      if (iterator != pending_.end()) {
+        auto failed = std::move(iterator->second);
+        pending_.erase(iterator);
+        failed.reject("transport rejected RPC frame");
+      }
     }
     return rpcId;
   }
@@ -135,7 +160,7 @@ class RpcSocket final {
   void Close() {
     if (closed_.exchange(true)) return;
     connected_.store(false);
-    transport_->Close();
+    CloseTransportSafely();
     RejectAll("RPC socket closed");
     std::scoped_lock lock(queueMutex_);
     inbound_.clear();
@@ -185,11 +210,13 @@ class RpcSocket final {
       if (handler != handlers_.end()) {
         handler->second(frame);
       } else if (errorHandler_) {
-        errorHandler_("unhandled server message msgcode=" + std::to_string(msgcode) +
-                      " rpcId=" + (rpcId.has_value() ? std::to_string(*rpcId) : "none"));
+        InvokeErrorHandlerSafely("unhandled server message msgcode=" + std::to_string(msgcode) +
+                                 " rpcId=" + (rpcId.has_value() ? std::to_string(*rpcId) : "none"));
       }
     } catch (const std::exception& error) {
-      if (errorHandler_) errorHandler_(error.what());
+      InvokeErrorHandlerSafely(error.what());
+    } catch (...) {
+      InvokeErrorHandlerSafely("unknown handler error");
     }
   }
 
@@ -218,40 +245,81 @@ class RpcSocket final {
 
   void ExpireRequests() {
     const auto now = Clock::now();
+    std::vector<Pending> expired;
     for (auto iterator = pending_.begin(); iterator != pending_.end();) {
       if (iterator->second.deadline > now) {
         ++iterator;
         continue;
       }
-      auto pending = std::move(iterator->second);
+      expired.push_back(std::move(iterator->second));
       iterator = pending_.erase(iterator);
-      pending.reject("RPC timeout");
+    }
+    for (auto& item : expired) {
+      InvokeRejectSafely(item.reject, "RPC timeout");
     }
   }
 
   void HandleClosed(std::string reason) {
     closed_.store(true);
     connected_.store(false);
-    transport_->Close();
+    CloseTransportSafely();
     RejectAll(reason.empty() ? "transport closed" : reason);
-    if (errorHandler_) errorHandler_(std::move(reason));
+    InvokeErrorHandlerSafely(reason);
   }
 
   void FailAndClose(const std::string& reason) {
     closed_.store(true);
     connected_.store(false);
-    transport_->Close();
+    CloseTransportSafely();
     RejectAll(reason);
     {
       std::scoped_lock lock(queueMutex_);
       inbound_.clear();
     }
-    if (errorHandler_) errorHandler_(reason);
+    InvokeErrorHandlerSafely(reason);
+  }
+
+  void CloseTransportSafely() noexcept {
+    try {
+      transport_->Close();
+    } catch (const std::exception& error) {
+      InvokeErrorHandlerSafely(error.what());
+    } catch (...) {
+      InvokeErrorHandlerSafely("transport close failed");
+    }
   }
 
   void RejectAll(const std::string& reason) {
-    for (auto& [_, pending] : pending_) pending.reject(reason);
+    auto pending = std::move(pending_);
     pending_.clear();
+    for (auto& [_, call] : pending) {
+      InvokeRejectSafely(call.reject, reason);
+    }
+  }
+
+  void InvokeErrorHandlerSafely(const std::string& reason) noexcept {
+    if (!errorHandler_) return;
+    try {
+      errorHandler_(reason);
+    } catch (...) {
+    }
+  }
+
+  void InvokeRejectSafely(ErrorHandler& reject, const std::string& reason) noexcept {
+    if (!reject) return;
+    try {
+      reject(reason);
+    } catch (const std::exception& error) {
+      try {
+        InvokeErrorHandlerSafely(error.what());
+      } catch (...) {
+      }
+    } catch (...) {
+      try {
+        InvokeErrorHandlerSafely("unknown reject callback error");
+      } catch (...) {
+      }
+    }
   }
 
   std::unique_ptr<IClientTransport> transport_;

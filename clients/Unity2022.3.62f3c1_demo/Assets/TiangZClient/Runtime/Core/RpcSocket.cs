@@ -24,7 +24,7 @@ public sealed class RpcSocket : IDisposable
         public ushort ResponseCode;
         public Action<byte[]>? Resolve;
         public Action<Exception>? Reject;
-        public CancellationTokenRegistration Cancellation;
+        public Action<CancellationToken>? Cancel;
     }
 
     private readonly ClientEndpoint endpoint;
@@ -37,7 +37,10 @@ public sealed class RpcSocket : IDisposable
     private readonly SemaphoreSlim sendLock = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private ClientWebSocket? socket;
+    private Task? connectTask;
     private Task? receiveTask;
+    private Func<ClientWebSocket, byte[], CancellationToken, Task> sendFrameTransport =
+        static (ws, frame, token) => ws.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, token);
     private uint nextRpcId = 1;
     private int queuedMessages;
     private int closed;
@@ -60,22 +63,82 @@ public sealed class RpcSocket : IDisposable
 
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
-        if (State == ClientConnectionState.Connected) return;
-        if (State == ClientConnectionState.Closed || Volatile.Read(ref closed) != 0) throw new ClientRpcException("RPC socket is closed");
-        State = ClientConnectionState.Connecting;
-        socket = new ClientWebSocket();
+        cancellationToken.ThrowIfCancellationRequested();
+        Task activeConnect;
+        lock (pendingLock)
+        {
+            if (Volatile.Read(ref closed) != 0 || State == ClientConnectionState.Closed)
+            {
+                throw new ClientRpcException("RPC socket is closed");
+            }
+            if (State == ClientConnectionState.Connected && connectTask == null) return;
+            if (connectTask == null)
+            {
+                State = ClientConnectionState.Connecting;
+                connectTask = ConnectCoreAsync();
+            }
+            activeConnect = connectTask;
+        }
+        await WaitWithCancellationAsync(activeConnect, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ConnectCoreAsync()
+    {
+        var created = new ClientWebSocket();
+        Volatile.Write(ref socket, created);
         try
         {
-            await socket.ConnectAsync(endpoint.ToUri(), cancellationToken).ConfigureAwait(false);
-            State = ClientConnectionState.Connected;
-            receiveTask = ReceiveLoopAsync(socket, lifetime.Token);
+            if (Volatile.Read(ref closed) != 0)
+            {
+                DisposeSocketIfOwned(created);
+                throw new ClientRpcException("RPC socket is closed");
+            }
+            try
+            {
+                await created.ConnectAsync(endpoint.ToUri(), lifetime.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (Volatile.Read(ref closed) != 0 || lifetime.IsCancellationRequested)
+            {
+                DisposeSocketIfOwned(created);
+                throw new ClientRpcException("RPC socket is closed", error);
+            }
+            catch (Exception error)
+            {
+                lock (pendingLock)
+                {
+                    State = ClientConnectionState.Closed;
+                }
+                DisposeSocketIfOwned(created);
+                if (Volatile.Read(ref closed) != 0) throw new ClientRpcException("RPC socket is closed", error);
+                throw new ClientRpcException($"无法连接 {endpoint.ToUri()}: {error.Message}", error);
+            }
+
+            var closedDuringConnect = false;
+            lock (pendingLock)
+            {
+                if (Volatile.Read(ref closed) != 0)
+                {
+                    State = ClientConnectionState.Closed;
+                    closedDuringConnect = true;
+                }
+                else
+                {
+                    State = ClientConnectionState.Connected;
+                    receiveTask = ReceiveLoopAsync(created, lifetime.Token);
+                }
+            }
+            if (closedDuringConnect)
+            {
+                DisposeSocketIfOwned(created);
+                throw new ClientRpcException("RPC socket is closed");
+            }
         }
-        catch (Exception error)
+        finally
         {
-            State = ClientConnectionState.Closed;
-            socket.Dispose();
-            socket = null;
-            throw new ClientRpcException($"无法连接 {endpoint.ToUri()}: {error.Message}");
+            lock (pendingLock)
+            {
+                connectTask = null;
+            }
         }
     }
 
@@ -87,6 +150,7 @@ public sealed class RpcSocket : IDisposable
         where TResponse : IRpcResponse
     {
         EnsureConnected();
+        cancellationToken.ThrowIfCancellationRequested();
         var completion = new TaskCompletionSource<TResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(defaultTimeoutMs);
@@ -109,33 +173,81 @@ public sealed class RpcSocket : IDisposable
                 }
             },
             Reject = error => completion.TrySetException(error),
+            Cancel = token => completion.TrySetCanceled(token),
         };
         lock (pendingLock)
         {
+            if (Volatile.Read(ref closed) != 0 || State != ClientConnectionState.Connected)
+            {
+                throw new ClientRpcException("RPC socket is closed");
+            }
             rpcId = AllocateRpcIdLocked();
             pending[rpcId] = pendingCall;
         }
-        descriptor.SetRpcId(request, rpcId);
-        pendingCall.Cancellation = timeout.Token.Register(() => CancelPending(rpcId, new TimeoutException($"{descriptor.Name} 超时")));
+        CancellationTokenRegistration registration = default;
         try
         {
-            await SendFrameAsync(Frame.Pack(descriptor.RequestCode, descriptor.EncodeRequest(request)), cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception error)
-        {
-            if (TakePending(rpcId, out var removed))
+            try
             {
-                removed.Cancellation.Dispose();
-                removed.Reject?.Invoke(error);
+                descriptor.SetRpcId(request, rpcId);
+                var frame = Frame.Pack(descriptor.RequestCode, descriptor.EncodeRequest(request));
+                registration = timeout.Token.Register(() =>
+                {
+                    if (cancellationToken.IsCancellationRequested) CancelPending(rpcId, cancellationToken);
+                    else FailPending(rpcId, new TimeoutException($"{descriptor.Name} 超时"));
+                });
+                if (!timeout.IsCancellationRequested && IsPendingActive(rpcId, completion))
+                {
+                    var sendTask = SendFrameAsync(
+                        frame,
+                        timeout.Token,
+                        lifetime.Token,
+                        () => !timeout.IsCancellationRequested && IsPendingActive(rpcId, completion));
+                    var finished = await Task.WhenAny(sendTask, completion.Task).ConfigureAwait(false);
+                    if (ReferenceEquals(finished, sendTask))
+                    {
+                        await sendTask.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        ObserveFaultedTask(sendTask);
+                    }
+                }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (TakePending(rpcId, out var removed))
+                {
+                    removed.Cancel?.Invoke(cancellationToken);
+                }
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                if (TakePending(rpcId, out var removed))
+                {
+                    removed.Reject?.Invoke(new TimeoutException($"{descriptor.Name} 超时"));
+                }
+            }
+            catch (Exception error)
+            {
+                if (TakePending(rpcId, out var removed))
+                {
+                    removed.Reject?.Invoke(error);
+                }
+            }
+            return await completion.Task.ConfigureAwait(false);
         }
-        return await completion.Task.ConfigureAwait(false);
+        finally
+        {
+            registration.Dispose();
+        }
     }
 
     public async Task SendAsync<TMessage>(MessageDescriptor<TMessage> descriptor, TMessage message, CancellationToken cancellationToken = default)
     {
         EnsureConnected();
-        await SendFrameAsync(Frame.Pack(descriptor.MessageCode, descriptor.Encode(message)), cancellationToken).ConfigureAwait(false);
+        var sendTask = SendFrameAsync(Frame.Pack(descriptor.MessageCode, descriptor.Encode(message)), cancellationToken, lifetime.Token);
+        await WaitWithCancellationAsync(sendTask, cancellationToken).ConfigureAwait(false);
     }
 
     public Action On<TMessage>(MessageDescriptor<TMessage> descriptor, Action<TMessage> handler)
@@ -204,19 +316,28 @@ public sealed class RpcSocket : IDisposable
         if (Interlocked.Exchange(ref closed, 1) != 0) return;
         State = ClientConnectionState.Closed;
         lifetime.Cancel();
-        socket?.Abort();
-        socket?.Dispose();
-        socket = null;
+        var current = Interlocked.Exchange(ref socket, null);
+        if (current != null)
+        {
+            try
+            {
+                current.Abort();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            current.Dispose();
+        }
         PendingCall[] calls;
         lock (pendingLock)
         {
+            State = ClientConnectionState.Closed;
             calls = new PendingCall[pending.Count];
             pending.Values.CopyTo(calls, 0);
             pending.Clear();
         }
         foreach (var item in calls)
         {
-            item.Cancellation.Dispose();
             item.Reject?.Invoke(reason ?? new ClientRpcException("RPC socket closed"));
         }
         while (inbound.TryDequeue(out _)) Interlocked.Decrement(ref queuedMessages);
@@ -225,18 +346,75 @@ public sealed class RpcSocket : IDisposable
 
     public void Dispose() => Close();
 
-    private async Task SendFrameAsync(byte[] frame, CancellationToken cancellationToken)
+    private async Task SendFrameAsync(
+        byte[] frame,
+        CancellationToken waitLockToken,
+        CancellationToken sendIoToken,
+        Func<bool>? shouldSend = null)
     {
-        var current = socket ?? throw new ClientRpcException("RPC socket is not connected");
-        await sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await sendLock.WaitAsync(waitLockToken).ConfigureAwait(false);
         try
         {
-            await current.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, cancellationToken).ConfigureAwait(false);
+            // 持锁后再次读取 socket，避免并发 Close 后对已释放实例抛出 ObjectDisposedException。
+            // Re-read socket under sendLock so a concurrent Close fails with ClientRpcException instead of ObjectDisposedException.
+            var current = Volatile.Read(ref socket);
+            if (Volatile.Read(ref closed) != 0 || current == null)
+            {
+                throw new ClientRpcException("RPC socket is closed");
+            }
+            if (shouldSend != null && !shouldSend()) return;
+            try
+            {
+                await sendFrameTransport(current, frame, sendIoToken).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException error) when (Volatile.Read(ref closed) != 0)
+            {
+                throw new ClientRpcException("RPC socket is closed", error);
+            }
+            catch (OperationCanceledException error) when (sendIoToken.IsCancellationRequested)
+            {
+                throw new ClientRpcException("RPC socket is closed", error);
+            }
         }
         finally
         {
             sendLock.Release();
         }
+    }
+
+    private static async Task WaitWithCancellationAsync(Task task, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.CanBeCanceled)
+        {
+            await task.ConfigureAwait(false);
+            return;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), canceled))
+        {
+            var finished = await Task.WhenAny(task, canceled.Task).ConfigureAwait(false);
+            if (ReferenceEquals(finished, canceled.Task))
+            {
+                ObserveFaultedTask(task);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        await task.ConfigureAwait(false);
+    }
+
+    private static void ObserveFaultedTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(
+            static completed => _ = completed.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task ReceiveLoopAsync(ClientWebSocket current, CancellationToken cancellationToken)
@@ -284,46 +462,92 @@ public sealed class RpcSocket : IDisposable
 
     private void HandleFrame(byte[] frame)
     {
+        ushort messageCode;
+        byte[] payload;
         try
         {
-            var messageCode = Frame.ReadMessageCode(frame);
-            var payload = Frame.Payload(frame);
-            var rpcId = ExtractRpcId(payload);
-            if (rpcId.HasValue && TakePending(rpcId.Value, out var call))
-            {
-                call.Cancellation.Dispose();
-                if (call.ResponseCode != messageCode) call.Reject?.Invoke(new ClientRpcException("RPC响应消息码不匹配"));
-                else call.Resolve?.Invoke(payload);
-                return;
-            }
-            if (!handlers.TryGetValue(messageCode, out var list)) return;
-            foreach (var handler in list.ToArray()) handler(payload);
+            messageCode = Frame.ReadMessageCode(frame);
+            payload = Frame.Payload(frame);
         }
         catch (Exception error)
         {
             HandlerError?.Invoke(error);
+            return;
+        }
+
+        uint? rpcId;
+        try
+        {
+            rpcId = ExtractRpcId(payload);
+        }
+        catch (Exception error)
+        {
+            var corruptError = new ClientRpcException($"消息 {messageCode} 的 Protobuf 负载损坏: {error.Message}", error);
+            HandlerError?.Invoke(corruptError);
+            return;
+        }
+
+        if (rpcId.HasValue && TakePending(rpcId.Value, out var call))
+        {
+            if (call.ResponseCode != messageCode) call.Reject?.Invoke(new ClientRpcException("RPC响应消息码不匹配"));
+            else call.Resolve?.Invoke(payload);
+            return;
+        }
+        if (!handlers.TryGetValue(messageCode, out var list)) return;
+        foreach (var handler in list.ToArray())
+        {
+            try
+            {
+                handler(payload);
+            }
+            catch (Exception error)
+            {
+                HandlerError?.Invoke(error);
+            }
         }
     }
 
     private static uint? ExtractRpcId(byte[] payload)
     {
-        try
+        var reader = new BinaryReader(payload);
+        while (!reader.EndOfMessage)
         {
-            var reader = new BinaryReader(payload);
-            while (!reader.EndOfMessage)
+            var tag = reader.ReadTag();
+            if (tag.FieldNumber == 90)
             {
-                var tag = reader.ReadTag();
-                if (tag.FieldNumber == 90 && tag.WireType == 0) return reader.ReadUInt32();
-                reader.Skip(tag.WireType);
+                if (tag.WireType != 0) throw new InvalidOperationException($"invalid rpcId wire type: {tag.WireType}");
+                return reader.ReadUInt32();
             }
+            reader.Skip(tag.WireType);
         }
-        catch { }
         return null;
     }
 
-    private void CancelPending(uint rpcId, Exception error)
+    private void CancelPending(uint rpcId, CancellationToken cancellationToken)
+    {
+        if (TakePending(rpcId, out var call)) call.Cancel?.Invoke(cancellationToken);
+    }
+
+    private void FailPending(uint rpcId, Exception error)
     {
         if (TakePending(rpcId, out var call)) call.Reject?.Invoke(error);
+    }
+
+    private bool IsPendingActive<TResponse>(uint rpcId, TaskCompletionSource<TResponse> completion)
+    {
+        if (completion.Task.IsCompleted || Volatile.Read(ref closed) != 0) return false;
+        lock (pendingLock)
+        {
+            return pending.ContainsKey(rpcId);
+        }
+    }
+
+    private void DisposeSocketIfOwned(ClientWebSocket candidate)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref socket, null, candidate), candidate))
+        {
+            candidate.Dispose();
+        }
     }
 
     private bool TakePending(uint rpcId, out PendingCall call)
@@ -353,7 +577,10 @@ public sealed class RpcSocket : IDisposable
 
     private void EnsureConnected()
     {
-        if (State != ClientConnectionState.Connected || socket == null) throw new ClientRpcException("RPC socket 尚未连接");
+        if (Volatile.Read(ref closed) != 0 || State != ClientConnectionState.Connected || Volatile.Read(ref socket) == null)
+        {
+            throw new ClientRpcException("RPC socket 尚未连接");
+        }
     }
 }
 }
